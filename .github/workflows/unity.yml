@@ -1,0 +1,170 @@
+name: Unity
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  checks: write
+
+env:
+  UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+  UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+  UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+  UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+
+jobs:
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        unityVersion:
+          - 2022.3.62f3
+          - 6000.6.7f1
+    steps:
+      - name: Check Unity license
+        id: license
+        run: |
+          if [ -n "$UNITY_LICENSE" ] || [ -n "$UNITY_SERIAL" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Unity tests skipped. Configure UNITY_LICENSE (or UNITY_SERIAL), UNITY_EMAIL, and UNITY_PASSWORD repository secrets to enable them."
+          fi
+
+      - name: Free disk space for the Unity image
+        if: steps.license.outputs.available == 'true'
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+        with:
+          large-packages: false
+
+      - name: Check out the repository
+        if: steps.license.outputs.available == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set the Unity version of the project
+        if: steps.license.outputs.available == 'true'
+        env:
+          UNITY_VERSION: ${{ matrix.unityVersion }}
+        run: |
+          mkdir -p UnityProject/ProjectSettings UnityProject/Assets
+          printf 'm_EditorVersion: %s\n' "$UNITY_VERSION" > UnityProject/ProjectSettings/ProjectVersion.txt
+
+      - name: Restore the Library folder
+        if: steps.license.outputs.available == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: UnityProject/Library
+          key: Library-tests-${{ matrix.unityVersion }}-${{ hashFiles('UnityPackage/**', 'UnityProject/**') }}
+          restore-keys: Library-tests-${{ matrix.unityVersion }}-
+
+      - name: Run EditMode and PlayMode tests
+        if: steps.license.outputs.available == 'true'
+        uses: game-ci/unity-test-runner@32e57712352b500e17974b245a6dce9e11a73213 # v4.4.0
+        env:
+          # Code coverage crashes PlayMode tests on Unity 6 (game-ci/unity-test-runner#301).
+          GAME_CI_COVERAGE_ENABLED: false
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          unityVersion: ${{ matrix.unityVersion }}
+          cliVersion: v0.1.72
+          projectPath: UnityProject
+          testMode: all
+          artifactsPath: artifacts
+          githubToken: ${{ github.token }}
+          checkName: Test results on ${{ matrix.unityVersion }}
+
+      - name: Verify zero package compiler and analyzer warnings
+        if: always() && steps.license.outputs.available == 'true'
+        run: |
+          warnings=$(grep -hsE "warning (CS|UAC)" artifacts/*.log | grep -e "UnityPackage" | sort -u || true)
+          if [ -n "$warnings" ]; then
+            echo "$warnings"
+            echo "::error::UnityPackage compiled with warnings."
+            exit 1
+          fi
+
+      - name: Upload test results
+        if: always() && steps.license.outputs.available == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-${{ matrix.unityVersion }}
+          path: artifacts
+          retention-days: 7
+
+  builds:
+    name: Player build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - unityVersion: 2022.3.62f3
+            targetPlatform: WebGL
+          - unityVersion: 2022.3.62f3
+            targetPlatform: Android
+          - unityVersion: 6000.6.7f1
+            targetPlatform: WebGL
+          - unityVersion: 6000.6.7f1
+            targetPlatform: Android
+          - unityVersion: 6000.6.7f1
+            targetPlatform: iOS
+          - unityVersion: 6000.6.7f1
+            targetPlatform: StandaloneOSX
+          - unityVersion: 6000.6.7f1
+            targetPlatform: StandaloneLinux64
+          - unityVersion: 6000.6.7f1
+            targetPlatform: StandaloneWindows64
+    steps:
+      - name: Check Unity license
+        id: license
+        run: |
+          if [ -n "$UNITY_LICENSE" ] || [ -n "$UNITY_SERIAL" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Unity player build skipped because Unity license secrets are not configured."
+          fi
+
+      - name: Free disk space for the Unity image
+        if: steps.license.outputs.available == 'true'
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+        with:
+          large-packages: false
+
+      - name: Check out the repository
+        if: steps.license.outputs.available == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set the Unity version of the project
+        if: steps.license.outputs.available == 'true'
+        env:
+          UNITY_VERSION: ${{ matrix.unityVersion }}
+        run: |
+          mkdir -p UnityProject/ProjectSettings UnityProject/Assets
+          printf 'm_EditorVersion: %s\n' "$UNITY_VERSION" > UnityProject/ProjectSettings/ProjectVersion.txt
+
+      - name: Strip testables from manifest for player build
+        if: steps.license.outputs.available == 'true'
+        run: |
+          manifest=UnityProject/Packages/manifest.json
+          jq 'del(.testables)' "$manifest" > manifest.tmp
+          mv manifest.tmp "$manifest"
+
+      - name: Copy package samples into project
+        if: steps.license.outputs.available == 'true'
+        run: cp -r UnityPackage/Samples~ UnityProject/Assets/Samples
+
+      - name: Build sample player
+        if: steps.license.outputs.available == 'true'
+        uses: game-ci/unity-builder@adaf7cd8f42fd48fbbf2d4f5f67ca30d87f819f1 # v5.0.1
+        with:
+          unityVersion: ${{ matrix.unityVersion }}
+          targetPlatform: ${{ matrix.targetPlatform }}
+          projectPath: UnityProject
+          buildMethod: reromanlee.EventAggregator.ContinuousIntegration.PlayerBuild.Build
+          versioning: None
