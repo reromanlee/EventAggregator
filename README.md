@@ -1,69 +1,71 @@
 ### About EventAggregator
 
-A type-keyed publish/subscribe event bus for Unity that publishes without locks or garbage, from any thread, on every platform.
+Type-keyed publish/subscribe event bus for Unity with 0 B, lock-free, single-fence publishing from any thread across Desktop, Mobile, WebGL, and Dedicated Server.
 
-Producers publish plain structs or classes; listeners implement `IEventListener<T>` and subscribe per event type. The whole API is two interfaces and one class, with no reflection, code generation or dependencies, so it behaves identically under Mono and IL2CPP, with managed code stripping, on desktop, mobile, consoles and WebGL.
+![EventAggregator architecture overview](Documentation/Assets/event-aggregator-overview.svg)
 
-It is built for long-running production use: listeners removed mid-publish stop at once, destroyed MonoBehaviours are pruned automatically, a throwing listener never blocks the rest, and teardown order can never crash shutdown code. The Event Debugger window shows every publish and delivery live, as a tree of chain reactions.
+Producers publish `readonly struct` or class payloads; listeners implement `IEventListener<in TEvent>` and subscribe per exact event type. The public API stays two interfaces and one class with zero reflection, code generation, or package dependencies across Mono, IL2CPP, High managed code stripping, and disabled Domain Reloads.
 
-![Event Debugger showcase](.github/EventAggregatorDemo.gif)
+Built for long-running production workloads: mid-publish unsubscribes stop immediately, destroyed `UnityEngine.Object` listeners auto-prune on the main thread, throwing listeners isolate via `Debug.LogException` or a custom error handler, and teardown never crashes on disposal order.
 
 ### Features
 
-1. Zero-allocation, lock-free publishing
-2. Thread-safe and fully re-entrant
-3. IL2CPP, stripping and WebGL safe
-4. Live Event Debugger window
-5. Unsubscribe takes effect mid-publish
-6. Destroyed Unity listeners auto-pruned
-7. Throwing listeners never block others
-8. O(1) subscribe, even in huge bursts
-9. Infinite-loop guard in dev builds
+1. Zero-allocation, lock-free, 1-fence publish
+2. Thread-safe and fully re-entrant dispatch
+3. Unity 2022.3 LTS through Unity 6000.6+ safe
+4. Live virtualized Event Debugger window
+5. Immediate mid-publish unsubscribe cutoff
+6. Destroyed Unity object pruning and guard
+7. Isolated exceptions with optional error sink
+8. Amortized O(1) subscribe and unsubscribe
+9. Depth-64 cycle guard in checked builds
 
-Detailed about features - see [FEATURES.md](Documentation/FEATURES.md). How the package is tested - see [TESTING.md](Documentation/TESTING.md).
+![Event Debugger live trace](Documentation/Assets/event-debugger-demo.gif)
+
+Detailed about features - see [FEATURES.md](Documentation/FEATURES.md). Detailed about testing - see [TESTING.md](Documentation/TESTING.md). Detailed about continuous integration - see [CI.md](Documentation/CI.md).
 
 ### Performance
 
-**Publishing allocates nothing and never locks.** In an IL2CPP release build on an Intel Core i7-12700K, a publish costs about 10 ns plus about 3 ns per listener: 13 ns for one listener and 43 ns for ten. The hot path performs a single memory fence regardless of listener count, which keeps it cheap on ARM mobile devices, where IL2CPP's fences are costly.
+Publishing allocates `0 B` and takes `0` locks. On an Intel Core i7-12700K under IL2CPP Release (`High` stripping), a publish costs ~`10 ns` fixed plus ~`3 ns` per listener (`13 ns` for 1 listener, `43 ns` for 10). Strictly `1` memory fence runs per publish regardless of listener count, avoiding per-listener `dmb` / `mfence` stalls on ARM mobile hardware.
 
-**Subscribing scales linearly.** 5,000 listeners joining one event in a single frame take about 2 ms and 1 MB under IL2CPP, so spawn waves stay safe even on WebGL, where garbage can only be collected between frames. With the Event Debugger closed or paused, the editor adds a single flag check per publish.
+Subscribing and unsubscribing scale linearly at amortized `O(1)`: `5,000` subscriptions into one event type take ~`2.3 ms` and ~`1 MB` under IL2CPP, keeping spawn waves safe on WebGL. Closing or pausing the Event Debugger reduces editor overhead to one flag read per publish.
 
 Detailed about performance - see [PERFORMANCE.md](Documentation/PERFORMANCE.md).
 
 ### Requirements
 
-1. Unity 2022.3 LTS or newer, including Unity 6.
-2. Mono or IL2CPP scripting backend.
-3. No package dependencies.
+1. Unity `2022.3` LTS or newer, including Unity `6` (`6000.0` through `6000.6+`).
+2. Mono or IL2CPP scripting backend (Desktop, Mobile, WebGL, Console, Dedicated Server).
+3. Zero external package dependencies.
 
 ### Limitations
 
-1. Events match their exact type only.
-2. Delivery is synchronous, on the publishing thread.
-3. Listeners stay referenced until unsubscribed.
-4. Listeners must be classes, not structs.
-5. The loop guard exists in editor and dev builds only.
+1. Events match the exact compile-time `TEvent` argument only.
+2. Delivery is synchronous on the publishing thread.
+3. Buses retain strong references to listeners until unsubscribed or pruned.
+4. Listeners must be reference types (classes), not value types.
+5. The depth-64 recursion guard compiles only in Editor, Checked, Debug, and Development builds.
 
 ### How to install
 
-1. **Git URL.** In Unity, open **Window ▸ Package Manager ▸ + ▸ Add package from git URL…** and enter `https://github.com/reromanlee/EventAggregator.git?path=/UnityPackage#1.0.0`. Drop `#1.0.0` to track the latest `main` instead of a release.
-2. **Manifest.** Add the same URL to `Packages/manifest.json`:
+1. Git URL: in Unity Package Manager (`Window -> Package Manager -> + -> Add package from git URL`), enter `https://github.com/reromanlee/EventAggregator.git?path=/UnityPackage#2.0.0` (omit `#2.0.0` to track `main`).
+2. Manifest: add the package to `Packages/manifest.json`:
 
    ```json
    {
      "dependencies": {
-       "com.reromanlee.eventaggregator": "https://github.com/reromanlee/EventAggregator.git?path=/UnityPackage#1.0.0"
+       "com.reromanlee.eventaggregator": "https://github.com/reromanlee/EventAggregator.git?path=/UnityPackage#2.0.0"
      }
    }
    ```
 
-3. **Tarball.** Download `com.reromanlee.eventaggregator-1.0.0.tgz` from the [latest release](https://github.com/reromanlee/EventAggregator/releases/latest), then choose **+ ▸ Add package from tarball…** in the Package Manager.
+3. Tarball: download `com.reromanlee.eventaggregator-2.0.0.tgz` from the [latest release](https://github.com/reromanlee/EventAggregator/releases/latest) and import via `+ -> Add package from tarball`.
 
-The **Getting Started** sample can then be imported from the package's **Samples** tab in the Package Manager.
+Import the self-contained Getting Started sample (`GettingStarted.unity`) from the package's Samples tab in Package Manager.
 
 ### How to use
 
-**Create one `EventBus` at your composition root** (a bootstrap MonoBehaviour or your DI container), share it through `IEventBus`, and call `Dispose` on shutdown. Define events as small `readonly struct`s, which flow through the bus without boxing or garbage.
+Create scoped `EventBus` instances at your composition root, inject them as `IEventBus`, and call `Dispose` on teardown. Define events as small `readonly struct` types to publish with `0 B` allocation.
 
 ```csharp
 using reromanlee.EventAggregator;
@@ -77,21 +79,21 @@ public readonly struct ScoreChanged
 eventBus.Publish(new ScoreChanged(42));
 ```
 
-**Listeners implement `IEventListener<T>` and pair `Subscribe` with `Unsubscribe`**, ideally in `OnEnable` and `OnDisable`, so a disabled object never handles events. A class listening to several event types names each type explicitly, as in `Subscribe<ScoreChanged>(this)`.
+Implement `IEventListener<TEvent>` and pair `Subscribe` with `Unsubscribe` in `OnEnable` and `OnDisable`. Specify the event type explicitly (`Subscribe<ScoreChanged>(this)`) when one class listens to multiple event types.
 
 ```csharp
 public sealed class ScoreLabel : MonoBehaviour, IEventListener<ScoreChanged>
 {
-    private IEventBus eventBus; // injected by your composition root
+    private IEventBus eventBus;
 
     private void OnEnable() => eventBus.Subscribe(this);
     private void OnDisable() => eventBus.Unsubscribe(this);
 
-    public void Handle(ScoreChanged eventData) => Debug.Log($"Score: {eventData.Score}");
+    public void Handle(ScoreChanged payload) => Debug.Log($"Score: {payload.Score}");
 }
 ```
 
-**Open Window ▸ Analysis ▸ Event Debugger** to watch events live, and name buses with `bus.SetDebugName("Gameplay")`, which is stripped from player builds. Use `bus.HasListeners<T>()` to skip building expensive events nobody listens to.
+Open `Window -> Analysis -> Event Debugger` to inspect live chains across buses, label buses via `bus.SetDebugName("Gameplay")` (stripped from players), pass an optional `Action<Exception, object>` to `new EventBus(errorHandler)` for telemetry routing, and gate expensive payloads with `bus.HasListeners<T>()`.
 
 Detailed about usage - see [USAGE.md](Documentation/USAGE.md).
 

@@ -1,4 +1,4 @@
 using System.Runtime.CompilerServices;
 
-// Lets the editor tests drive the internal Event Debugger window.
-[assembly: InternalsVisibleTo("reromanlee.EventAggregator.Editor.Tests")]
+// Exposes the internal Event Debugger window and row types to the Editor test assembly.
+[assembly: InternalsVisibleTo("reromanlee.EventAggregator.Tests.Editor")]

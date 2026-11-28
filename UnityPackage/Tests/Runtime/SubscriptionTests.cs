@@ -119,27 +119,27 @@ namespace reromanlee.EventAggregator.Tests
         {
             List<int> order = new();
             List<RecordingListener<Ping>> listeners = new();
-            for (int i = 0; i < count; i++)
+            for (int index = 0; index < count; index++)
             {
-                int id = i;
+                int id = index;
                 RecordingListener<Ping> listener = new() { OnHandle = _ => order.Add(id) };
                 listeners.Add(listener);
                 bus.Subscribe(listener);
             }
 
             List<int> expected = new();
-            for (int i = 0; i < count; i += 2)
+            for (int index = 0; index < count; index += 2)
             {
-                bus.Unsubscribe(listeners[i]);
+                bus.Unsubscribe(listeners[index]);
             }
-            for (int i = 1; i < count; i += 2)
+            for (int index = 1; index < count; index += 2)
             {
-                expected.Add(i);
+                expected.Add(index);
             }
-            for (int i = 0; i < count; i += 4)
+            for (int index = 0; index < count; index += 4)
             {
-                bus.Subscribe(listeners[i]);
-                expected.Add(i);
+                bus.Subscribe(listeners[index]);
+                expected.Add(index);
             }
 
             bus.Publish(new Ping());
@@ -153,9 +153,9 @@ namespace reromanlee.EventAggregator.Tests
             RecordingListener<Ping> stable = new();
             bus.Subscribe(stable);
             RecordingListener<Ping>[] pool = new RecordingListener<Ping>[32];
-            for (int i = 0; i < pool.Length; i++)
+            for (int index = 0; index < pool.Length; index++)
             {
-                pool[i] = new RecordingListener<Ping>();
+                pool[index] = new RecordingListener<Ping>();
             }
 
             for (int round = 0; round < 10000; round++)

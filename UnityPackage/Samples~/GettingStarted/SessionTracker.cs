@@ -2,7 +2,7 @@ using UnityEngine;
 
 namespace reromanlee.EventAggregator.Samples.GettingStarted
 {
-    /// <summary>Bridges the application bus to the user interface bus: keeps the best score across matches and announces match results.</summary>
+    /// <summary>Tracks best score across matches and bridges application events to UI notifications.</summary>
     public sealed class SessionTracker : MonoBehaviour, IEventListener<MatchStarted>, IEventListener<MatchEnded>
     {
         [SerializeField] private int bestScore;
@@ -28,17 +28,17 @@ namespace reromanlee.EventAggregator.Samples.GettingStarted
             applicationBus.Unsubscribe<MatchEnded>(this);
         }
 
-        public void Handle(MatchStarted eventData)
+        public void Handle(MatchStarted payload)
         {
-            interfaceBus.Publish(new NotificationRequested(NotificationKind.MatchStarted, eventData.MatchNumber));
+            interfaceBus.Publish(new NotificationRequested(NotificationKind.MatchStarted, payload.MatchNumber));
         }
 
-        public void Handle(MatchEnded eventData)
+        public void Handle(MatchEnded payload)
         {
-            interfaceBus.Publish(new NotificationRequested(NotificationKind.MatchEnded, eventData.FinalScore));
-            if (eventData.FinalScore > bestScore)
+            interfaceBus.Publish(new NotificationRequested(NotificationKind.MatchEnded, payload.FinalScore));
+            if (payload.FinalScore > bestScore)
             {
-                bestScore = eventData.FinalScore;
+                bestScore = payload.FinalScore;
                 interfaceBus.Publish(new NotificationRequested(NotificationKind.NewBestScore, bestScore));
             }
         }

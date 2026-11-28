@@ -2,11 +2,7 @@ using UnityEngine;
 
 namespace reromanlee.EventAggregator.Samples.GettingStarted
 {
-    /// <summary>
-    /// Bridges a match bus to the user interface bus: listens to gameplay events and publishes what the HUD should
-    /// show. Gameplay never references the interface, and the Event Debugger shows each translation as a chain
-    /// that crosses from one bus into another.
-    /// </summary>
+    /// <summary>Bridges a scoped match bus to the user interface bus without coupling gameplay to UI.</summary>
     public sealed class MatchPresenter : MonoBehaviour,
         IEventListener<EnemySpawned>, IEventListener<EnemyDefeated>, IEventListener<ScoreChanged>, IEventListener<MilestoneReached>
     {
@@ -21,7 +17,6 @@ namespace reromanlee.EventAggregator.Samples.GettingStarted
             interfaceBus = userInterface;
         }
 
-        // A class listening to several event types names each type explicitly.
         private void OnEnable()
         {
             matchBus.Subscribe<EnemySpawned>(this);
@@ -39,27 +34,27 @@ namespace reromanlee.EventAggregator.Samples.GettingStarted
             matchBus.Unsubscribe<MilestoneReached>(this);
         }
 
-        public void Handle(EnemySpawned eventData)
+        public void Handle(EnemySpawned payload)
         {
             enemiesAlive++;
             PublishHud();
         }
 
-        public void Handle(EnemyDefeated eventData)
+        public void Handle(EnemyDefeated payload)
         {
             enemiesAlive--;
             PublishHud();
         }
 
-        public void Handle(ScoreChanged eventData)
+        public void Handle(ScoreChanged payload)
         {
-            score = eventData.Score;
+            score = payload.Score;
             PublishHud();
         }
 
-        public void Handle(MilestoneReached eventData)
+        public void Handle(MilestoneReached payload)
         {
-            interfaceBus.Publish(new NotificationRequested(NotificationKind.MilestoneReached, eventData.Milestone));
+            interfaceBus.Publish(new NotificationRequested(NotificationKind.MilestoneReached, payload.Milestone));
         }
 
         private void PublishHud()

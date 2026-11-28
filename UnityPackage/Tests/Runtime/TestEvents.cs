@@ -26,7 +26,6 @@ namespace reromanlee.EventAggregator.Tests
     {
     }
 
-    /// <summary>Records every event it receives and optionally runs a callback while handling it.</summary>
     internal sealed class RecordingListener<TEvent> : IEventListener<TEvent>
     {
         public readonly List<TEvent> Received = new();
@@ -34,56 +33,53 @@ namespace reromanlee.EventAggregator.Tests
 
         public int Count => Received.Count;
 
-        public void Handle(TEvent eventData)
+        public void Handle(TEvent payload)
         {
-            Received.Add(eventData);
-            OnHandle?.Invoke(eventData);
+            Received.Add(payload);
+            OnHandle?.Invoke(payload);
         }
     }
 
-    /// <summary>Counts events thread-safely without allocating, for concurrency and allocation tests.</summary>
     internal sealed class CountingListener<TEvent> : IEventListener<TEvent>
     {
         private int count;
 
         public int Count => Volatile.Read(ref count);
 
-        public void Handle(TEvent eventData)
+        public void Handle(TEvent payload)
         {
             Interlocked.Increment(ref count);
         }
     }
 
-    /// <summary>A listener of two event types, as a class would implement for several events.</summary>
     internal sealed class MultiListener : IEventListener<Ping>, IEventListener<Pong>
     {
         public int PingCount;
         public int PongCount;
 
-        public void Handle(Ping eventData)
+        public void Handle(Ping payload)
         {
             PingCount++;
         }
 
-        public void Handle(Pong eventData)
+        public void Handle(Pong payload)
         {
             PongCount++;
         }
     }
 
-    /// <summary>Claims to equal every other instance, to prove the bus identifies listeners by reference.</summary>
     internal sealed class EqualsEverythingListener : IEventListener<Ping>
     {
         public int Count;
 
-        public void Handle(Ping eventData)
+        public void Handle(Ping payload)
         {
             Count++;
         }
 
-        public override bool Equals(object obj)
+        public override bool Equals(object other)
         {
-            return obj is EqualsEverythingListener;
+            return other is EqualsEverythingListener;
         }
 
         public override int GetHashCode()
@@ -94,12 +90,11 @@ namespace reromanlee.EventAggregator.Tests
 
     internal struct StructListener : IEventListener<Ping>
     {
-        public void Handle(Ping eventData)
+        public void Handle(Ping payload)
         {
         }
     }
 
-    /// <summary>Publishes the event it handles again, forming an infinite publish loop.</summary>
     internal sealed class RepublishingListener : IEventListener<Ping>
     {
         private readonly IEventBus bus;
@@ -110,10 +105,10 @@ namespace reromanlee.EventAggregator.Tests
             this.bus = bus;
         }
 
-        public void Handle(Ping eventData)
+        public void Handle(Ping payload)
         {
             Count++;
-            bus.Publish(new Ping(eventData.Value + 1));
+            bus.Publish(new Ping(payload.Value + 1));
         }
     }
 }

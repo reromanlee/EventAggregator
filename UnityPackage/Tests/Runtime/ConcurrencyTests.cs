@@ -1,13 +1,15 @@
 using System;
 using System.Collections.Generic;
+using System.Text.RegularExpressions;
 using System.Threading;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.TestTools;
+using Object = UnityEngine.Object;
 
 namespace reromanlee.EventAggregator.Tests
 {
-    /// <summary>WebGL players have no threads, so these tests run everywhere else.</summary>
+    /// <summary>WebGL players are single-threaded, so multi-threaded tests exclude WebGL.</summary>
     [UnityPlatform(exclude = new[] { RuntimePlatform.WebGLPlayer })]
     public sealed class ConcurrencyTests
     {
@@ -28,9 +30,9 @@ namespace reromanlee.EventAggregator.Tests
                 try
                 {
                     CountingListener<Ping>[] pool = new CountingListener<Ping>[64];
-                    for (int i = 0; i < pool.Length; i++)
+                    for (int index = 0; index < pool.Length; index++)
                     {
-                        pool[i] = new CountingListener<Ping>();
+                        pool[index] = new CountingListener<Ping>();
                     }
                     for (int round = 0; Volatile.Read(ref isStopping) == 0; round++)
                     {
@@ -45,7 +47,7 @@ namespace reromanlee.EventAggregator.Tests
             });
 
             List<Thread> publishers = new();
-            for (int i = 0; i < PublisherCount; i++)
+            for (int threadIndex = 0; threadIndex < PublisherCount; threadIndex++)
             {
                 publishers.Add(new Thread(() =>
                 {
@@ -82,12 +84,12 @@ namespace reromanlee.EventAggregator.Tests
             using EventBus bus = new();
             CountingListener<Ping>[][] batches = new CountingListener<Ping>[ThreadCount][];
             List<Thread> threads = new();
-            for (int t = 0; t < ThreadCount; t++)
+            for (int threadIndex = 0; threadIndex < ThreadCount; threadIndex++)
             {
-                CountingListener<Ping>[] batch = batches[t] = new CountingListener<Ping>[ListenersPerThread];
-                for (int i = 0; i < batch.Length; i++)
+                CountingListener<Ping>[] batch = batches[threadIndex] = new CountingListener<Ping>[ListenersPerThread];
+                for (int index = 0; index < batch.Length; index++)
                 {
-                    batch[i] = new CountingListener<Ping>();
+                    batch[index] = new CountingListener<Ping>();
                 }
                 threads.Add(new Thread(() =>
                 {
@@ -105,6 +107,68 @@ namespace reromanlee.EventAggregator.Tests
             foreach (CountingListener<Ping>[] batch in batches)
             {
                 Assert.That(Array.TrueForAll(batch, listener => listener.Count == 1));
+            }
+        }
+
+#if UNITY_EDITOR || UNITY_ASSERTIONS || UNITY_ENABLE_CHECKS
+        [Test]
+        public void ConcurrentPublishAfterDispose_LogsSingleWarning()
+        {
+            const int ThreadCount = 4;
+            EventBus bus = new();
+            bus.Dispose();
+
+            LogAssert.Expect(LogType.Warning, new Regex("published on a disposed EventBus"));
+            using ManualResetEventSlim startGate = new(false);
+            List<Thread> threads = new();
+            for (int threadIndex = 0; threadIndex < ThreadCount; threadIndex++)
+            {
+                threads.Add(new Thread(() =>
+                {
+                    startGate.Wait();
+                    for (int attempt = 0; attempt < 50; attempt++)
+                    {
+                        bus.Publish(new Ping(attempt));
+                    }
+                }));
+            }
+
+            threads.ForEach(thread => thread.Start());
+            startGate.Set();
+            threads.ForEach(thread => thread.Join());
+            LogAssert.NoUnexpectedReceived();
+        }
+#endif
+
+        [Test]
+        public void BackgroundThreadPublish_WithSubscribedUnityObject_DeliversWithoutMainThreadCheckFailure()
+        {
+            using EventBus bus = new();
+            DestroyableAssetListener listener = ScriptableObject.CreateInstance<DestroyableAssetListener>();
+            try
+            {
+                bus.Subscribe(listener);
+                Exception failure = null;
+                Thread worker = new(() =>
+                {
+                    try
+                    {
+                        bus.Publish(new Ping(1));
+                    }
+                    catch (Exception exception)
+                    {
+                        failure = exception;
+                    }
+                });
+                worker.Start();
+                worker.Join();
+
+                Assert.That(failure, Is.Null, failure?.ToString());
+                Assert.That(listener.Count, Is.EqualTo(1));
+            }
+            finally
+            {
+                Object.DestroyImmediate(listener);
             }
         }
     }

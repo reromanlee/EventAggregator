@@ -17,7 +17,7 @@ namespace reromanlee.EventAggregator.Tests
             bus.Subscribe(listener);
             bus.Dispose();
 
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
+#if UNITY_EDITOR || UNITY_ASSERTIONS || UNITY_ENABLE_CHECKS
             LogAssert.Expect(LogType.Warning, new Regex("published on a disposed EventBus"));
 #endif
             bus.Publish(new Ping());
@@ -61,7 +61,7 @@ namespace reromanlee.EventAggregator.Tests
             bus.Subscribe(listener);
             Object.DestroyImmediate(gameObject);
 
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
+#if UNITY_EDITOR || UNITY_ASSERTIONS || UNITY_ENABLE_CHECKS
             LogAssert.Expect(LogType.Warning, new Regex("was destroyed while still subscribed"));
 #endif
             bus.Publish(new Ping());
@@ -82,13 +82,31 @@ namespace reromanlee.EventAggregator.Tests
             bus.Subscribe(survivor);
             Object.DestroyImmediate(listener);
 
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
+#if UNITY_EDITOR || UNITY_ASSERTIONS || UNITY_ENABLE_CHECKS
             LogAssert.Expect(LogType.Warning, new Regex("was destroyed while still subscribed"));
 #endif
             bus.Publish(new Ping());
 
             Assert.That(listener.Count, Is.Zero);
             Assert.That(survivor.Count, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void SubscribeDestroyedUnityObject_IsIgnoredWithWarning()
+        {
+            using EventBus bus = new();
+            DestroyableAssetListener listener = ScriptableObject.CreateInstance<DestroyableAssetListener>();
+            Object.DestroyImmediate(listener);
+
+#if UNITY_EDITOR || UNITY_ASSERTIONS || UNITY_ENABLE_CHECKS
+            LogAssert.Expect(LogType.Warning, new Regex("already destroyed and was not subscribed"));
+#endif
+            bus.Subscribe(listener);
+
+            Assert.That(bus.HasListeners<Ping>(), Is.False);
+            bus.Publish(new Ping());
+            Assert.That(listener.Count, Is.Zero);
+            LogAssert.NoUnexpectedReceived();
         }
 
         [Test]
@@ -108,5 +126,21 @@ namespace reromanlee.EventAggregator.Tests
                 Object.DestroyImmediate(listener);
             }
         }
+
+#if UNITY_EDITOR || UNITY_ASSERTIONS || UNITY_ENABLE_CHECKS
+        [Test]
+        public void ResetThreadDiagnostics_KeepsNormalPublishingOperational()
+        {
+            EventBus.ResetThreadDiagnostics();
+            using EventBus bus = new();
+            RecordingListener<Ping> listener = new();
+            bus.Subscribe(listener);
+
+            bus.Publish(new Ping(7));
+
+            Assert.That(listener.Count, Is.EqualTo(1));
+            Assert.That(listener.Received[0].Value, Is.EqualTo(7));
+        }
+#endif
     }
 }

@@ -3,51 +3,50 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
+using UnityEngine;
 
 namespace reromanlee.EventAggregator
 {
     /// <summary>
-    /// Editor-only trace hub behind the Event Debugger window. Every <see cref="EventBus"/> registers here, and
-    /// while at least one recorder (an open, recording window) is active, the publish path reports each publish
-    /// and each delivery so the window can show what fired and where it went.
+    /// Editor-only trace hub powering the Event Debugger window. Bus instances register as weak references
+    /// and emit publish/delivery records only while at least one recorder is active.
     /// </summary>
     /// <remarks>
-    /// This type, and every call into it, is compiled only in the editor. With no recorder active the publish
-    /// path pays a single flag check. All members are thread-safe; publishes may be reported from any thread.
+    /// Compiled only in the Unity Editor (zero footprint in player builds). All public/internal members are
+    /// thread-safe. Holds <see cref="WeakReference{T}"/> of <see cref="object"/> so diagnostics never couple
+    /// upward to concrete bus implementations.
     /// </remarks>
     internal static class EventBusDebugger
     {
         internal enum EntryKind : byte
         {
-            /// <summary>Someone called Publish: the subject fired the event.</summary>
+            /// <summary>Publish call: subject fired the event.</summary>
             Publish,
 
-            /// <summary>One listener received the event: the event went to the subject.</summary>
+            /// <summary>Delivery call: event reached the subject listener.</summary>
             Delivery,
         }
 
-        /// <summary>One immutable row of the trace. Stores types, not names, so recording never formats strings.</summary>
+        /// <summary>Immutable trace entry storing <see cref="Type"/> references so capture formats zero strings.</summary>
         internal readonly struct TraceEntry
         {
-            /// <summary>Monotonically increasing and contiguous; never reset, so consumers can poll incrementally.</summary>
+            /// <summary>Monotonically increasing contiguous sequence number for incremental polling.</summary>
             public readonly long Sequence;
 
-            /// <summary>Groups a root publish with every entry it caused, across buses.</summary>
+            /// <summary>Correlates a root publish with all chained publishes and deliveries across buses.</summary>
             public readonly long ChainId;
 
-            /// <summary>UTC ticks of when the entry was recorded.</summary>
+            /// <summary>UTC ticks captured when the entry was recorded.</summary>
             public readonly long TimestampTicks;
 
             public readonly Type EventType;
 
-            /// <summary>The publisher for <see cref="EntryKind.Publish"/> (null when unknown), the receiving listener
-            /// for <see cref="EntryKind.Delivery"/>.</summary>
+            /// <summary>Publisher for <see cref="EntryKind.Publish"/> (null when unresolved), listener for <see cref="EntryKind.Delivery"/>.</summary>
             public readonly Type SubjectType;
 
             public readonly int BusId;
 
-            /// <summary>Chain depth: 0 for a root publish, +1 per level of events firing events. Deliveries are one
-            /// deeper than the publish that produced them.</summary>
+            /// <summary>Chain nesting depth: 0 for root publishes, +1 per nested publish or delivery.</summary>
             public readonly int Depth;
 
             public readonly EntryKind Kind;
@@ -65,17 +64,17 @@ namespace reromanlee.EventAggregator
             }
         }
 
-        /// <summary>A bus known to the debugger, as shown in the window's bus filter.</summary>
-        internal readonly struct BusInfo
+        /// <summary>Snapshot of one bus entry shown in the Event Debugger filter menu.</summary>
+        internal readonly struct BusSnapshot
         {
             public readonly int Id;
 
-            /// <summary>The name set via <see cref="EventBus.SetDebugName"/>, or "EventBus N".</summary>
+            /// <summary>Custom name assigned by the bus, or default "EventBus N".</summary>
             public readonly string DisplayName;
 
             public readonly bool IsDisposed;
 
-            public BusInfo(int id, string displayName, bool isDisposed)
+            public BusSnapshot(int id, string displayName, bool isDisposed)
             {
                 Id = id;
                 DisplayName = displayName;
@@ -91,24 +90,23 @@ namespace reromanlee.EventAggregator
             public bool IsDisposed;
             public int EntryCount;
 
-            // Weak, so the debugger never keeps a bus alive and can forget buses collected without Dispose.
-            public WeakReference<EventBus> Bus;
+            // Weak reference avoids pinning abandoned buses and keeps Diagnostics decoupled from concrete bus types.
+            public WeakReference<object> Bus;
 
             public string DisplayName => CustomName ?? DefaultName;
 
             public bool IsGone => IsDisposed || !Bus.TryGetTarget(out _);
         }
 
-        /// <summary>Trace entries retained; the oldest are overwritten once full, so memory stays bounded.</summary>
+        /// <summary>Fixed ring-buffer ceiling so long Editor sessions never grow unbounded.</summary>
         internal const int Capacity = 10000;
 
         private static readonly object gate = new();
 
-        // Creation order for the filter, plus id lookup for the per-entry bookkeeping.
         private static readonly List<BusRecord> buses = new();
         private static readonly Dictionary<int, BusRecord> busesById = new();
 
-        // Ring buffer, allocated on first record so sessions that never open the window pay nothing.
+        // Lazily allocated on first recorded entry so sessions without the window allocate 0 B.
         private static TraceEntry[] entries;
         private static int oldestIndex;
         private static int entryCount;
@@ -120,29 +118,38 @@ namespace reromanlee.EventAggregator
         private static int clearCount;
         private static int recorderCount;
 
-        // The listener whose Handle is executing on this thread, so chained publishes can name their publisher.
+        // Active listener executing on this thread so nested publishes attribute their publisher without stack walks.
         [ThreadStatic] private static Type currentHandler;
 
-        // The chain the current publish on this thread belongs to; minted at every root publish.
+        // Active chain identifier minted at depth 0 on this thread.
         [ThreadStatic] private static long currentChain;
 
-        /// <summary>True while at least one recorder is active. Checked by every publish in the editor.</summary>
+        /// <summary>True while at least one recorder is active. Single flag check on the editor publish path.</summary>
         internal static bool IsRecording => Volatile.Read(ref recorderCount) > 0;
 
-        /// <summary>Bumped on every change (entry, registration, rename, disposal, clear). Poll it cheaply and copy
-        /// entries only when it changed.</summary>
+        /// <summary>Monotonic change counter polled cheaply by UI windows before copying entries.</summary>
         internal static int Version => Volatile.Read(ref version);
 
-        /// <summary>Bumped by <see cref="Clear"/> so consumers know to discard rows they already built.</summary>
+        /// <summary>Incremented on <see cref="Clear"/> so windows discard cached rows.</summary>
         internal static int ClearCount => Volatile.Read(ref clearCount);
 
-        /// <summary>Starts recording for one consumer. Pair every call with <see cref="RemoveRecorder"/>.</summary>
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void OnSubsystemRegistration()
+        {
+            // Reset stale main-thread context and reclaim gone buses across disabled-Domain-Reload Play Mode runs.
+            // recorderCount is deliberately preserved because open EditorWindow instances remain active across Play Mode.
+            currentHandler = null;
+            currentChain = 0;
+            PruneGoneBuses();
+        }
+
+        /// <summary>Activates recording for one consumer. Pair with <see cref="RemoveRecorder"/>.</summary>
         internal static void AddRecorder()
         {
             Interlocked.Increment(ref recorderCount);
         }
 
-        /// <summary>Stops recording for one consumer. Never drops below zero, so unbalanced calls are harmless.</summary>
+        /// <summary>Deactivates recording for one consumer. Clamped at zero so unbalanced calls stay safe.</summary>
         internal static void RemoveRecorder()
         {
             int current;
@@ -157,15 +164,15 @@ namespace reromanlee.EventAggregator
             while (Interlocked.CompareExchange(ref recorderCount, current - 1, current) != current);
         }
 
-        /// <summary>Registers a new bus and returns its debugger id.</summary>
-        internal static int Register(EventBus bus)
+        /// <summary>Registers a bus instance and returns its debugger identifier.</summary>
+        internal static int Register(object bus)
         {
             lock (gate)
             {
                 int id = ++nextBusId;
 
-                // No '#' in the default name: editor menus parse a trailing "#N" as a Shift+N shortcut.
-                BusRecord record = new() { Id = id, DefaultName = $"EventBus {id}", Bus = new WeakReference<EventBus>(bus) };
+                // Omit '#' from default names because Unity editor menus parse trailing "#N" as Shift+N shortcuts.
+                BusRecord record = new() { Id = id, DefaultName = $"EventBus {id}", Bus = new WeakReference<object>(bus) };
                 buses.Add(record);
                 busesById.Add(id, record);
                 version++;
@@ -173,7 +180,7 @@ namespace reromanlee.EventAggregator
             }
         }
 
-        /// <summary>Marks a bus disposed. It stays listed while trace entries still reference it.</summary>
+        /// <summary>Marks a bus disposed; retains it while trace entries still reference it.</summary>
         internal static void Unregister(int busId)
         {
             lock (gate)
@@ -187,7 +194,7 @@ namespace reromanlee.EventAggregator
             }
         }
 
-        /// <summary>Gives a bus a custom display name; null or whitespace restores the default.</summary>
+        /// <summary>Assigns a custom display name; null or whitespace restores the default.</summary>
         internal static void SetBusName(int busId, string name)
         {
             lock (gate)
@@ -200,28 +207,47 @@ namespace reromanlee.EventAggregator
             }
         }
 
-        /// <summary>
-        /// Fills <paramref name="target"/> with the known buses in creation order. Buses collected without being
-        /// disposed are reported as disposed while their entries remain, and forgotten afterwards.
-        /// </summary>
-        internal static void GetBuses(List<BusInfo> target)
+        /// <summary>Removes disposed or garbage-collected buses that have zero retained trace entries.</summary>
+        internal static void PruneGoneBuses()
         {
-            target.Clear();
             lock (gate)
             {
-                for (int i = buses.Count - 1; i >= 0; i--)
+                bool hasRemoved = false;
+                for (int index = buses.Count - 1; index >= 0; index--)
                 {
-                    PruneIfUnreferenced(buses[i]);
+                    BusRecord record = buses[index];
+                    if (record.EntryCount <= 0 && record.IsGone)
+                    {
+                        buses.RemoveAt(index);
+                        busesById.Remove(record.Id);
+                        hasRemoved = true;
+                    }
                 }
-                foreach (BusRecord record in buses)
+                if (hasRemoved)
                 {
-                    target.Add(new BusInfo(record.Id, record.DisplayName, record.IsGone));
+                    version++;
                 }
             }
         }
 
-        /// <summary>Records a publish. The publisher is the listener currently handling an event on this thread
-        /// (a chained publish), or is resolved from the call stack for root publishes.</summary>
+        /// <summary>Populates <paramref name="target"/> with known buses in creation order after pruning gone entries.</summary>
+        internal static void GetBuses(List<BusSnapshot> target)
+        {
+            target.Clear();
+            lock (gate)
+            {
+                for (int index = buses.Count - 1; index >= 0; index--)
+                {
+                    PruneIfUnreferenced(buses[index]);
+                }
+                foreach (BusRecord record in buses)
+                {
+                    target.Add(new BusSnapshot(record.Id, record.DisplayName, record.IsGone));
+                }
+            }
+        }
+
+        /// <summary>Records one publish event and resolves its publisher from active handler state or the call stack.</summary>
         internal static void RecordPublish(int busId, Type eventType, int depth)
         {
             if (depth == 0)
@@ -232,14 +258,13 @@ namespace reromanlee.EventAggregator
             Append(busId, EntryKind.Publish, depth, eventType, publisher);
         }
 
-        /// <summary>Records one event reaching one listener.</summary>
+        /// <summary>Records one delivery to a listener.</summary>
         internal static void RecordDelivery(int busId, Type eventType, Type listenerType, int depth)
         {
             Append(busId, EntryKind.Delivery, depth, eventType, listenerType);
         }
 
-        /// <summary>Marks <paramref name="listenerType"/> as the executing handler on this thread and returns the
-        /// previous one, which must be restored via <see cref="EndHandler"/>.</summary>
+        /// <summary>Sets the active handler type on this thread and returns the prior value for <see cref="EndHandler"/>.</summary>
         internal static Type BeginHandler(Type listenerType)
         {
             Type previous = currentHandler;
@@ -252,16 +277,16 @@ namespace reromanlee.EventAggregator
             currentHandler = previous;
         }
 
-        /// <summary>Discards all trace entries and forgets disposed buses. Live buses stay registered.</summary>
+        /// <summary>Discards retained trace entries and prunes disposed or collected buses; live buses remain registered.</summary>
         internal static void Clear()
         {
             lock (gate)
             {
                 oldestIndex = 0;
                 entryCount = 0;
-                for (int i = buses.Count - 1; i >= 0; i--)
+                for (int index = buses.Count - 1; index >= 0; index--)
                 {
-                    BusRecord record = buses[i];
+                    BusRecord record = buses[index];
                     record.EntryCount = 0;
                     PruneIfUnreferenced(record);
                 }
@@ -271,8 +296,8 @@ namespace reromanlee.EventAggregator
         }
 
         /// <summary>
-        /// Appends every retained entry newer than <paramref name="sinceSequence"/> to <paramref name="target"/>, oldest
-        /// first, and returns the newest sequence seen. Pass -1 to copy everything retained.
+        /// Appends all retained entries newer than <paramref name="sinceSequence"/> to <paramref name="target"/>
+        /// in chronological order and returns the newest sequence observed. Pass -1 to read all retained entries.
         /// </summary>
         internal static long CopyEntriesSince(long sinceSequence, List<TraceEntry> target)
         {
@@ -322,7 +347,7 @@ namespace reromanlee.EventAggregator
             }
         }
 
-        /// <summary>Forgets a disposed or collected bus once no retained entry refers to it. Must be called under the gate.</summary>
+        /// <summary>Caller must hold <see cref="gate"/>.</summary>
         private static void PruneIfUnreferenced(BusRecord record)
         {
             if (record.EntryCount <= 0 && record.IsGone)
@@ -332,16 +357,13 @@ namespace reromanlee.EventAggregator
             }
         }
 
-        /// <summary>
-        /// Resolves the type that called Publish by walking the stack past this package's frames. Compiler-generated
-        /// types (async state machines, lambda closures) are unwrapped to the user type that declares them.
-        /// </summary>
+        /// <summary>Walks past package frames and unwraps compiler-generated closures/state machines to name the caller.</summary>
         private static Type ResolveExternalPublisher()
         {
             StackTrace stackTrace = new(2, false);
-            for (int i = 0; i < stackTrace.FrameCount; i++)
+            for (int index = 0; index < stackTrace.FrameCount; index++)
             {
-                Type type = stackTrace.GetFrame(i)?.GetMethod()?.DeclaringType;
+                Type type = stackTrace.GetFrame(index)?.GetMethod()?.DeclaringType;
                 if (type == null || type.Assembly == typeof(EventBusDebugger).Assembly)
                 {
                     continue;

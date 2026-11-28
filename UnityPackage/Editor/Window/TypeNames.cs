@@ -5,8 +5,7 @@ using System.Text;
 namespace reromanlee.EventAggregator.Editor
 {
     /// <summary>
-    /// Readable, cached display names for trace types: generic types render as <c>Name&lt;Argument&gt;</c> instead
-    /// of <c>Name`1</c>, and each name is built once per type. Main thread only.
+    /// Cached readable display names for trace types formatting generics as <c>Name&lt;Argument&gt;</c>. Main thread only.
     /// </summary>
     internal static class TypeNames
     {
@@ -41,13 +40,13 @@ namespace reromanlee.EventAggregator.Editor
             StringBuilder builder = new(aritySeparator >= 0 ? name.Substring(0, aritySeparator) : name);
             builder.Append('<');
             Type[] arguments = type.GetGenericArguments();
-            for (int i = 0; i < arguments.Length; i++)
+            for (int index = 0; index < arguments.Length; index++)
             {
-                if (i > 0)
+                if (index > 0)
                 {
                     builder.Append(", ");
                 }
-                builder.Append(Get(arguments[i]));
+                builder.Append(Get(arguments[index]));
             }
             return builder.Append('>').ToString();
         }

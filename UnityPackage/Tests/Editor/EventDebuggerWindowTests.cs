@@ -1,11 +1,14 @@
 using System;
 using System.Collections;
 using NUnit.Framework;
+using reromanlee.EventAggregator.Editor;
 using UnityEditor;
+using UnityEngine;
+using UnityEngine.Rendering;
 using UnityEngine.TestTools;
 using UnityEngine.UIElements;
 
-namespace reromanlee.EventAggregator.Editor.Tests
+namespace reromanlee.EventAggregator.Tests.Editor
 {
     public sealed class EventDebuggerWindowTests
     {
@@ -15,7 +18,7 @@ namespace reromanlee.EventAggregator.Editor.Tests
 
         private sealed class ProbeListener : IEventListener<WindowProbe>
         {
-            public void Handle(WindowProbe eventData)
+            public void Handle(WindowProbe payload)
             {
             }
         }
@@ -23,6 +26,8 @@ namespace reromanlee.EventAggregator.Editor.Tests
         [UnityTest]
         public IEnumerator OpenWindow_RecordsAndListsPublishedEvents()
         {
+            Assume.That(SystemInfo.graphicsDeviceType, Is.Not.EqualTo(GraphicsDeviceType.Null), "Opening an EditorWindow requires a graphics device.");
+
             EventDebugger window = EditorWindow.GetWindow<EventDebugger>();
             EventBus bus = new();
             try
@@ -34,8 +39,8 @@ namespace reromanlee.EventAggregator.Editor.Tests
                 bus.Publish(new WindowProbe());
 
                 ListView listView = null;
-                double deadline = EditorApplication.timeSinceStartup + 5.0;
-                while (EditorApplication.timeSinceStartup < deadline)
+                double deadlineSeconds = EditorApplication.timeSinceStartup + 5.0;
+                while (EditorApplication.timeSinceStartup < deadlineSeconds)
                 {
                     listView ??= window.rootVisualElement.Q<ListView>();
                     if (listView != null && listView.itemsSource.Count >= 2)
@@ -63,14 +68,14 @@ namespace reromanlee.EventAggregator.Editor.Tests
             VisualElement bus = row.Q(className: "trace-row__bus");
             Label busLabel = bus.Q<Label>(className: "trace-row__bus-name");
 
-            row.Bind(entry, isChainStart: false, busName: "Row Bus", timeWidth: 0f);
+            row.Bind(entry, isChainStart: false, busName: "Row Bus", timeWidthPixels: 0f);
             Assert.That(busLabel.text, Is.EqualTo("Row Bus"));
             Assert.That(bus.style.display.value, Is.EqualTo(DisplayStyle.Flex));
 
-            row.Bind(entry, isChainStart: false, busName: null, timeWidth: 0f);
+            row.Bind(entry, isChainStart: false, busName: null, timeWidthPixels: 0f);
             Assert.That(bus.style.display.value, Is.EqualTo(DisplayStyle.None));
 
-            row.Bind(entry, isChainStart: false, busName: "Row Bus", timeWidth: 0f);
+            row.Bind(entry, isChainStart: false, busName: "Row Bus", timeWidthPixels: 0f);
             Assert.That(bus.style.display.value, Is.EqualTo(DisplayStyle.Flex));
         }
     }

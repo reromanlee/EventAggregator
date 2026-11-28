@@ -2,7 +2,7 @@ using UnityEngine;
 
 namespace reromanlee.EventAggregator.Samples.GettingStarted
 {
-    /// <summary>A listener that publishes from inside its handler: each defeat becomes a score change, nested under it in the Event Debugger.</summary>
+    /// <summary>Accumulates points on <see cref="EnemyDefeated"/> and publishes chained <see cref="ScoreChanged"/> events.</summary>
     public sealed class ScoreKeeper : MonoBehaviour, IEventListener<EnemyDefeated>
     {
         private IEventBus eventBus;
@@ -10,13 +10,11 @@ namespace reromanlee.EventAggregator.Samples.GettingStarted
 
         public int Score => score;
 
-        /// <summary>Receives the bus from its composition root before the component is enabled.</summary>
         public void Construct(IEventBus bus)
         {
             eventBus = bus;
         }
 
-        // Subscribe and unsubscribe symmetrically, so a disabled or destroyed object never keeps listening.
         private void OnEnable()
         {
             eventBus.Subscribe(this);
@@ -27,10 +25,10 @@ namespace reromanlee.EventAggregator.Samples.GettingStarted
             eventBus.Unsubscribe(this);
         }
 
-        public void Handle(EnemyDefeated eventData)
+        public void Handle(EnemyDefeated payload)
         {
-            score += eventData.Points;
-            eventBus.Publish(new ScoreChanged(score, eventData.Points));
+            score += payload.Points;
+            eventBus.Publish(new ScoreChanged(score, payload.Points));
         }
     }
 }

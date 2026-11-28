@@ -7,81 +7,85 @@ using Debug = UnityEngine.Debug;
 namespace reromanlee.EventAggregator
 {
     /// <summary>
-    /// Thread-safe <see cref="IEventBus"/> implementation optimized for a publish-heavy workload.
+    /// Thread-safe, lock-free <see cref="IEventBus"/> optimized for high-frequency publishing across Unity platforms.
     /// </summary>
     /// <remarks>
-    /// <para><b>Performance.</b> <see cref="Publish{TEvent}"/> never locks and never allocates: it finds the
-    /// event type's listeners with one array read and walks them directly. Subscribing and unsubscribing are
-    /// amortized O(1), so even thousands of listeners joining in one frame cost linear time and memory.</para>
-    /// <para><b>Delivery semantics.</b> Events are delivered synchronously on the publishing thread, in
-    /// subscription order. Listeners added during a publish receive events from the next publish on.
-    /// Listeners removed during a publish stop receiving immediately, including the rest of the publish in
-    /// progress. A listener that throws is logged and skipped; the remaining listeners still receive the event.</para>
-    /// <para><b>Lifetime.</b> The bus holds strong references to listeners, so teardown code should always
-    /// unsubscribe. A listener that is a destroyed Unity object is skipped and unsubscribed automatically, with
-    /// a warning in the editor and development builds. After <see cref="Dispose"/>, publishing and
-    /// unsubscribing are harmless no-ops, so teardown order never matters.</para>
-    /// <para><b>Recursion.</b> In the editor and development builds, runaway recursive publishing (a handler
-    /// for event A publishing B whose handler publishes A again, forever) is reported as an error and the rest
-    /// of that event chain is cancelled, instead of crashing with an undebuggable stack overflow or freezing on
-    /// fan-out. The check is compiled out of release builds entirely.</para>
-    /// <para><b>Debugging.</b> While the Event Debugger window (Window ▸ Analysis ▸ Event Debugger) is open, every
-    /// bus reports its publishes and deliveries to it, where instances appear as "EventBus N" or the name given
-    /// via <see cref="SetDebugName"/>. With the window closed this costs one flag check per publish, and player
-    /// builds contain none of this instrumentation.</para>
+    /// <para>Publish hot path: O(listeners), 0 B steady-state allocation, 0 locks, and strictly 1 memory fence per
+    /// publish (acquire read of <see cref="groups"/>) regardless of listener count. Subscribe and unsubscribe are
+    /// amortized O(1) under an internal lock never held while listener handlers run.</para>
+    /// <para>Delivery and lifetime: synchronous on the publishing thread in subscription order; unsubscribing mid-publish
+    /// stops remaining deliveries immediately; subscribing mid-publish applies from the next publish onward. Destroyed
+    /// Unity objects are skipped and pruned on the main thread; post-dispose Publish, Unsubscribe, and HasListeners are
+    /// no-ops. Listener exceptions are isolated and routed to the optional error handler or <see cref="Debug.LogException"/>.</para>
+    /// <para>Diagnostics: recursion guard (limit 64 per thread) compiles only in Editor, Checked, Debug, and legacy
+    /// Development builds (<c>UNITY_EDITOR || UNITY_ASSERTIONS || UNITY_ENABLE_CHECKS</c>). Event Debugger tracing
+    /// (Window -> Analysis -> Event Debugger) compiles only in the Unity Editor and costs one flag check when idle.</para>
     /// </remarks>
     public sealed class EventBus : IEventBus, IDisposable
     {
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
+#if UNITY_EDITOR || UNITY_ASSERTIONS || UNITY_ENABLE_CHECKS
         /// <summary>
-        /// Nested publishes deeper than this are treated as an infinite publish loop. The counter is per thread
-        /// and shared by all bus instances; the limit is generous enough that legitimate chains never reach it.
+        /// Maximum per-thread nested publish depth before cancelling a runaway cycle across all bus instances.
         /// </summary>
-        private const int MaxPublishDepth = 64;
+        private const int MaximumPublishDepth = 64;
 
         [ThreadStatic] private static int publishDepth;
 
-        // Set once a runaway chain is reported; every remaining publish of that chain on this thread is then
-        // skipped so the stack unwinds in linear time instead of exploring each fan-out branch to the limit.
+        // Cancels remaining publishes in a runaway fan-out chain on this thread so unwinding stays linear.
         [ThreadStatic] private static bool isRunawayChainCancelled;
 #endif
 
-        // Listener groups indexed by EventTypeIndex<TEvent>.Value. Publish reads lock-free; Subscribe fills an
-        // empty slot or swaps in a grown copy under mutationLock. Reading this field is the publish path's only
-        // memory fence (IL2CPP turns every volatile read into a full fence); every later read is ordered by it.
+        // Indexed by EventTypeIndex<TEvent>.Value. Acquire read of this array is the publish path's sole memory fence.
         private volatile IEventListeners[] groups = Array.Empty<IEventListeners>();
 
-        // Serializes all mutations. Never held while listeners run, so handlers may publish, subscribe, or
-        // unsubscribe re-entrantly without deadlocking.
+        // Serializes mutations; never held while invoking listener handlers so re-entrant calls cannot deadlock.
         private readonly object mutationLock = new();
 
-        // Written under mutationLock, read after the acquire of groups; Dispose also empties groups, so a stale
-        // read can only delay the disposed warning, never deliver to a released listener.
+        // Optional exception sink invoked only inside catch (0 B happy-path overhead).
+        private readonly Action<Exception, object> errorHandler;
+
+        // Written under mutationLock before groups is cleared on Dispose; acquire of groups orders post-dispose checks.
         private bool isDisposed;
-        private bool hasWarnedPublishAfterDispose;
+        private int hasWarnedPublishAfterDispose;
 
 #if UNITY_EDITOR
-        // Identifies this instance in the Event Debugger window.
         private readonly int debugId;
 #endif
 
         /// <summary>
-        /// Creates an empty bus. In the editor, the instance registers itself with the Event Debugger window;
-        /// player builds skip registration entirely.
+        /// Creates an empty event bus that reports listener exceptions through <see cref="Debug.LogException"/>.
         /// </summary>
-        public EventBus()
+        public EventBus() : this(null)
         {
+        }
+
+        /// <summary>
+        /// Creates an empty event bus with an optional listener exception sink (for telemetry or headless servers).
+        /// Pass null to use <see cref="Debug.LogException"/>.
+        /// </summary>
+        /// <param name="errorHandler">Optional callback receiving the thrown exception and the listener instance.</param>
+        public EventBus(Action<Exception, object> errorHandler)
+        {
+            this.errorHandler = errorHandler;
 #if UNITY_EDITOR
             debugId = EventBusDebugger.Register(this);
 #endif
         }
 
+#if UNITY_EDITOR || UNITY_ASSERTIONS || UNITY_ENABLE_CHECKS
+        [UnityEngine.RuntimeInitializeOnLoadMethod(UnityEngine.RuntimeInitializeLoadType.SubsystemRegistration)]
+        internal static void ResetThreadDiagnostics()
+        {
+            publishDepth = 0;
+            isRunawayChainCancelled = false;
+        }
+#endif
+
         /// <summary>
-        /// Names this bus in the Event Debugger window in place of the default "EventBus N". Editor-only: calls
-        /// to this method are stripped from player builds by the compiler, arguments included.
+        /// Assigns a display name shown in the Event Debugger window in place of "EventBus N".
+        /// Stripped from player builds at call sites by the compiler.
         /// </summary>
-        /// <param name="name">The display name; null or whitespace restores the default. Buses sharing a name are
-        /// filtered together, and a '/' groups names into submenus of the bus filter.</param>
+        /// <param name="name">Display name; null or whitespace restores the default. Use '/' to group submenus.</param>
         [Conditional("UNITY_EDITOR")]
         public void SetDebugName(string name)
         {
@@ -91,13 +95,8 @@ namespace reromanlee.EventAggregator
         }
 
         /// <inheritdoc/>
-        /// <remarks>
-        /// Publishing on a disposed bus does nothing; the editor and development builds log one warning per bus,
-        /// since it usually means an object outlived the bus's owner.
-        /// </remarks>
-        public void Publish<TEvent>(TEvent eventData)
+        public void Publish<TEvent>(TEvent payload)
         {
-            // Disposal empties every group, so the disposed check only runs on the no-listeners path.
             EventListeners<TEvent> group = FindGroup<TEvent>();
             if (group == null && isDisposed)
             {
@@ -105,7 +104,7 @@ namespace reromanlee.EventAggregator
                 return;
             }
 
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
+#if UNITY_EDITOR || UNITY_ASSERTIONS || UNITY_ENABLE_CHECKS
             int depth = publishDepth;
             if (depth > 0 && isRunawayChainCancelled)
             {
@@ -121,8 +120,6 @@ namespace reromanlee.EventAggregator
             }
 #endif
 
-            // No subscribers for this event type (yet) is a normal situation, not an error: the listening
-            // system may simply not be active. Deliberately a silent no-op.
             if (group == null)
             {
                 return;
@@ -136,8 +133,8 @@ namespace reromanlee.EventAggregator
             }
             Subscription<TEvent>[] subscriptions = snapshot.Subscriptions;
 
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
-            if (depth >= MaxPublishDepth)
+#if UNITY_EDITOR || UNITY_ASSERTIONS || UNITY_ENABLE_CHECKS
+            if (depth >= MaximumPublishDepth)
             {
                 CancelRunawayChain<TEvent>();
                 return;
@@ -147,9 +144,9 @@ namespace reromanlee.EventAggregator
             try
             {
 #endif
-                for (int i = 0; i < length; i++)
+                for (int index = 0; index < length; index++)
                 {
-                    Subscription<TEvent> subscription = subscriptions[i];
+                    Subscription<TEvent> subscription = subscriptions[index];
                     if (subscription == null || !subscription.IsActive)
                     {
                         continue;
@@ -164,21 +161,21 @@ namespace reromanlee.EventAggregator
 #if UNITY_EDITOR
                     if (isRecording)
                     {
-                        DeliverRecorded(subscription, eventData, depth + 1);
+                        DeliverRecorded(subscription, payload, depth + 1);
                         continue;
                     }
 #endif
 
                     try
                     {
-                        subscription.Listener.Handle(eventData);
+                        subscription.Listener.Handle(payload);
                     }
                     catch (Exception exception)
                     {
                         ReportListenerException(subscription, exception);
                     }
                 }
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
+#if UNITY_EDITOR || UNITY_ASSERTIONS || UNITY_ENABLE_CHECKS
             }
             finally
             {
@@ -199,6 +196,13 @@ namespace reromanlee.EventAggregator
         {
             ValidateListener(listener);
 
+            // Prevent zombie registrations when teardown invokes Subscribe on an already-destroyed Unity object.
+            if (listener is UnityEngine.Object unityObject && UnityMainThread.IsCurrent && unityObject == null)
+            {
+                WarnSubscribeDestroyedListener<TEvent>(listener);
+                return;
+            }
+
             bool isDuplicate;
             lock (mutationLock)
             {
@@ -211,10 +215,10 @@ namespace reromanlee.EventAggregator
 
             if (isDuplicate)
             {
-                // A duplicate subscription would make the listener handle every event twice.
+                UnityEngine.Object context = UnityMainThread.IsCurrent ? listener as UnityEngine.Object : null;
                 Debug.LogWarning(
                     $"Listener '{listener.GetType().Name}' is already subscribed to '{typeof(TEvent).Name}'; duplicate subscription ignored.",
-                    listener as UnityEngine.Object);
+                    context);
             }
         }
 
@@ -227,8 +231,6 @@ namespace reromanlee.EventAggregator
                 throw new ArgumentNullException(nameof(listener));
             }
 
-            // Unsubscribing after disposal is a no-op rather than an error: teardown code (OnDisable/OnDestroy)
-            // routinely runs after the bus's owner has disposed it.
             if (isDisposed)
             {
                 return;
@@ -246,16 +248,13 @@ namespace reromanlee.EventAggregator
         /// <inheritdoc/>
         public bool HasListeners<TEvent>()
         {
-            // Disposal empties every group, so a disposed bus reports no listeners without a separate check.
             EventListeners<TEvent> group = FindGroup<TEvent>();
-            return group != null && group.ActiveCount > 0;
+            return group != null && group.HasActiveListeners;
         }
 
         /// <summary>
-        /// Releases all listeners and stops any delivery still in progress. Afterwards <see cref="Publish{TEvent}"/>,
-        /// <see cref="Unsubscribe{TEvent}"/> and <see cref="HasListeners{TEvent}"/> are harmless no-ops, while
-        /// <see cref="Subscribe{TEvent}"/> throws <see cref="ObjectDisposedException"/> because that listener would
-        /// never receive anything. Disposing more than once is allowed.
+        /// Releases all subscriptions and halts any in-flight deliveries. Idempotent across repeated calls.
+        /// Post-dispose Publish, Unsubscribe, and HasListeners are no-ops; Subscribe throws <see cref="ObjectDisposedException"/>.
         /// </summary>
         public void Dispose()
         {
@@ -292,7 +291,6 @@ namespace reromanlee.EventAggregator
                 throw new ArgumentNullException(nameof(listener));
             }
 
-            // A struct listener is boxed anew on every call, so Unsubscribe could never find the subscribed box.
             if (listener.GetType().IsValueType)
             {
                 throw new ArgumentException(
@@ -309,7 +307,7 @@ namespace reromanlee.EventAggregator
             return (uint)typeIndex < (uint)current.Length ? (EventListeners<TEvent>)current[typeIndex] : null;
         }
 
-        /// <summary>Must be called under <see cref="mutationLock"/>.</summary>
+        /// <summary>Caller must hold <see cref="mutationLock"/>.</summary>
         private EventListeners<TEvent> GetOrCreateGroup<TEvent>()
         {
             EventListeners<TEvent> group = FindGroup<TEvent>();
@@ -323,7 +321,6 @@ namespace reromanlee.EventAggregator
             IEventListeners[] current = groups;
             if (typeIndex < current.Length)
             {
-                // Release semantics: a lock-free reader that sees the group also sees it fully constructed.
                 Volatile.Write(ref current[typeIndex], group);
             }
             else
@@ -350,21 +347,43 @@ namespace reromanlee.EventAggregator
             }
         }
 
-        private static void ReportListenerException<TEvent>(Subscription<TEvent> subscription, Exception exception)
+        private void ReportListenerException<TEvent>(Subscription<TEvent> subscription, Exception exception)
         {
-            // LogException keeps the original stack trace clickable in the Console, and the listener as context
-            // highlights its GameObject when the entry is selected.
-            Debug.LogException(exception, subscription.UnityObject);
+            if (errorHandler != null)
+            {
+                try
+                {
+                    errorHandler(exception, subscription.Listener);
+                }
+                catch (Exception handlerException)
+                {
+                    LogUnityException(handlerException, subscription.UnityObject);
+                }
+                return;
+            }
+
+            LogUnityException(exception, subscription.UnityObject);
         }
 
-        [Conditional("UNITY_EDITOR"), Conditional("DEVELOPMENT_BUILD")]
+        private static void LogUnityException(Exception exception, UnityEngine.Object unityObject)
+        {
+            if (unityObject is not null && UnityMainThread.IsCurrent)
+            {
+                Debug.LogException(exception, unityObject);
+            }
+            else
+            {
+                Debug.LogException(exception);
+            }
+        }
+
+        [Conditional("UNITY_EDITOR"), Conditional("UNITY_ASSERTIONS"), Conditional("UNITY_ENABLE_CHECKS")]
         private void WarnPublishAfterDispose<TEvent>()
         {
-            if (hasWarnedPublishAfterDispose)
+            if (Interlocked.Exchange(ref hasWarnedPublishAfterDispose, 1) != 0)
             {
                 return;
             }
-            hasWarnedPublishAfterDispose = true;
 
             Debug.LogWarning(
                 $"'{typeof(TEvent).Name}' was published on a disposed EventBus and ignored. This usually means an object " +
@@ -372,7 +391,7 @@ namespace reromanlee.EventAggregator
                 "Further publishes on this bus are ignored without a warning.");
         }
 
-        [Conditional("UNITY_EDITOR"), Conditional("DEVELOPMENT_BUILD")]
+        [Conditional("UNITY_EDITOR"), Conditional("UNITY_ASSERTIONS"), Conditional("UNITY_ENABLE_CHECKS")]
         private static void WarnDestroyedListener<TEvent>(Subscription<TEvent> subscription)
         {
             Debug.LogWarning(
@@ -380,28 +399,34 @@ namespace reromanlee.EventAggregator
                 "and has been unsubscribed automatically. Unsubscribe in OnDisable or OnDestroy to release it deterministically.");
         }
 
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
+        [Conditional("UNITY_EDITOR"), Conditional("UNITY_ASSERTIONS"), Conditional("UNITY_ENABLE_CHECKS")]
+        private static void WarnSubscribeDestroyedListener<TEvent>(IEventListener<TEvent> listener)
+        {
+            Debug.LogWarning(
+                $"Listener '{listener.GetType().Name}' is already destroyed and was not subscribed to '{typeof(TEvent).Name}'.");
+        }
+
+#if UNITY_EDITOR || UNITY_ASSERTIONS || UNITY_ENABLE_CHECKS
         private static void CancelRunawayChain<TEvent>()
         {
             isRunawayChainCancelled = true;
             Debug.LogError(
-                $"Publish depth exceeded {MaxPublishDepth} while publishing '{typeof(TEvent).Name}': listeners are most likely " +
+                $"Publish depth exceeded {MaximumPublishDepth} while publishing '{typeof(TEvent).Name}': listeners are most likely " +
                 "publishing events that recursively trigger each other. The rest of this event chain was cancelled. " +
-                "This check exists only in the editor and development builds; a release build would overflow the stack.");
+                "This check compiles only in Editor, Checked, Debug, and Development builds; Release builds omit it.");
         }
 #endif
 
 #if UNITY_EDITOR
-        private void DeliverRecorded<TEvent>(Subscription<TEvent> subscription, TEvent eventData, int depth)
+        private void DeliverRecorded<TEvent>(Subscription<TEvent> subscription, TEvent payload, int depth)
         {
             Type listenerType = subscription.Listener.GetType();
             EventBusDebugger.RecordDelivery(debugId, typeof(TEvent), listenerType, depth);
 
-            // Marks this listener as the executing handler so events it publishes are attributed to it.
             Type previousHandler = EventBusDebugger.BeginHandler(listenerType);
             try
             {
-                subscription.Listener.Handle(eventData);
+                subscription.Listener.Handle(payload);
             }
             catch (Exception exception)
             {

@@ -12,7 +12,6 @@ namespace reromanlee.EventAggregator.Tests
         public void SetUp()
         {
 #if UNITY_EDITOR
-            // A recording Event Debugger window traces every publish, which allocates by design.
             Assume.That(EventBusDebugger.IsRecording, Is.False, "Close the Event Debugger window to measure allocations.");
 #endif
             bus = new EventBus();
@@ -27,7 +26,7 @@ namespace reromanlee.EventAggregator.Tests
         [Test]
         public void Publish_StructEventToListeners_AllocatesNothing()
         {
-            for (int i = 0; i < 10; i++)
+            for (int index = 0; index < 10; index++)
             {
                 bus.Subscribe(new CountingListener<Pong>());
             }

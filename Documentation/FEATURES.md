@@ -1,59 +1,51 @@
 ### Features
 
-A detailed look at what EventAggregator guarantees and why. For setup and code, see [USAGE.md](USAGE.md).
+Runtime contracts, concurrency guarantees, platform envelopes, and Editor Debugger behavior for `EventAggregator` `2.0.0`. For integration patterns, see [USAGE.md](USAGE.md).
 
 ### Zero-allocation, lock-free publishing
 
-`Publish` finds an event type's listeners with a single array read (each event type gets a small integer index on first use) and walks them directly. It never takes a lock and never allocates, so it is safe to call every frame, from any thread, on hot paths. Struct events are passed generically all the way to `Handle`, so they are never boxed.
+`Publish<TEvent>` resolves the listener group via a monotonic integer index (`EventTypeIndex<TEvent>.Value`) into a volatile array and walks an immutable `ListenerSnapshot<TEvent>`. It allocates `0 B`, acquires `0` locks, and executes strictly `1` memory fence per publish regardless of listener count. Value-type payloads pass generically without boxing.
 
 ### Delivery semantics
 
-1. Events are delivered **synchronously on the publishing thread**, in subscription order. `Publish` returns after the last listener ran.
-2. Event types are **matched exactly** by the type argument of `Publish<TEvent>`, which the compiler infers from the argument's static type. Publishing a derived event does not reach listeners of its base type; `Publish<BaseEvent>(derived)` does.
-3. Publishing an event nobody listens to is a valid, silent no-op.
-4. A listener **unsubscribed during a publish stops immediately**, including the rest of the publish in progress. A disabled or destroyed object never handles one more event from the thread that called `Unsubscribe`.
-5. A listener **subscribed during a publish** receives events from the next publish on, so chain reactions stay predictable.
+1. Synchronous in-order delivery: handlers execute on the publishing thread in subscription order; `Publish` returns after the final listener completes.
+2. Exact static type matching: listener selection uses the compile-time `TEvent` argument of `Publish<TEvent>`, not the runtime subtype. `Publish<BaseEvent>(derived)` targets `BaseEvent` listeners; `Publish(derived)` targets `DerivedEvent` listeners.
+3. Empty publish no-op: publishing an event type with zero subscribers returns immediately without warnings.
+4. Immediate mid-publish unsubscribe: a listener unsubscribed during an active publish stops receiving immediately on the calling thread, including the remainder of the active publish.
+5. Deferred mid-publish subscribe: a listener subscribed during an active publish receives from the next publish onward.
 
 ### Subscriptions and identity
 
-1. Listeners are identified **by reference**. `Equals` overrides (records, value-equality classes) cannot confuse duplicate detection or unsubscription.
-2. Subscribing the same instance to the same event type twice is ignored with a warning, so a listener never handles one event twice.
-3. Listeners must be classes. A struct listener is rejected with `ArgumentException`, because each call would box a new copy that could never be unsubscribed.
-4. `IEventListener<in TEvent>` is contravariant: a listener of a base type can be subscribed explicitly to a derived event, e.g. `Subscribe<DerivedEvent>(baseListener)`.
-5. Subscribing and unsubscribing are amortized O(1). Large groups switch to a hash lookup, and removals leave holes that are compacted in batches, so thousands of listeners can join or leave in one frame at linear cost.
+1. Reference identity: duplicate detection and removal use `ReferenceEquals` and `RuntimeHelpers.GetHashCode` (`IdentityComparer<T>`), ignoring `Equals` overrides and Unity's destroyed-object equality operator.
+2. Duplicate suppression: re-subscribing an already-registered listener instance to the same `TEvent` is ignored with a console warning.
+3. Reference-type enforcement: value-type listeners throw `ArgumentException` because boxing creates distinct instances that cannot be unsubscribed.
+4. Contravariance: `IEventListener<in TEvent>` allows explicit subscription of a base-event listener to a derived reference-type event (`Subscribe<DerivedEvent>(baseListener)`).
+5. Amortized `O(1)` mutations: groups up to `8` listeners scan linearly; larger groups promote to an identity `Dictionary`. Removals clear array slots in place and compact into a fresh array only when holes exceed live listeners.
 
-### Lifetime and teardown
+### Lifetime, teardown, and Domain Reload
 
-1. The bus holds **strong references** to listeners; always unsubscribe when a listener's lifetime ends.
-2. A listener that is a **destroyed Unity object** (MonoBehaviour, ScriptableObject) but was never unsubscribed is skipped and unsubscribed automatically in every build. The editor and development builds log a warning naming the leaked listener and event type.
-3. After `Dispose`, `Publish`, `Unsubscribe` and `HasListeners` are harmless no-ops, so Unity's non-deterministic destruction order can never crash teardown code. The editor and development builds log one warning per bus for the first publish after disposal. `Subscribe` after `Dispose` throws `ObjectDisposedException`, since that listener would never receive anything.
-4. `Dispose` also stops any delivery still in progress, and disposing twice is allowed.
+1. Strong references: the bus holds strong references until `Unsubscribe`, automatic destroyed-object pruning, or `Dispose`.
+2. Destroyed Unity object pruning and guard: destroyed `MonoBehaviour` and `ScriptableObject` listeners are skipped and removed automatically on the main thread during `Publish`, logging one warning in checked/editor builds. Passing an already-destroyed `UnityEngine.Object` to `Subscribe` on the main thread is ignored with a warning instead of registering a dead listener.
+3. Teardown-safe disposal: `Dispose` is idempotent, halts remaining in-flight deliveries, and turns subsequent `Publish`, `Unsubscribe`, and `HasListeners` calls into safe no-ops. Concurrent post-dispose publishes emit at most `1` warning per bus via `Interlocked.Exchange` in checked/editor builds. `Subscribe` after `Dispose` throws `ObjectDisposedException`.
+4. Disabled Domain Reload safety: `UnityMainThread` re-captures the main thread ID, `EventBus` resets main-thread recursion state, and `EventBusDebugger` prunes abandoned buses on `SubsystemRegistration` without clearing active window recorders or resetting monotonic `EventTypeIndex` IDs.
 
 ### Fault isolation
 
-A listener that throws is reported through `Debug.LogException`, with the listener as the log context, and delivery continues with the remaining listeners. Double-clicking the Console entry opens the line that threw, and selecting it highlights the listener's GameObject.
+Exceptions thrown by `IEventListener<TEvent>.Handle` are caught per listener so remaining listeners still execute. By default, exceptions log through `Debug.LogException` with the listener's `UnityEngine.Object` context on the main thread (and without Unity context off the main thread). Pass an `Action<Exception, object>` to `new EventBus(errorHandler)` to route exceptions to telemetry or headless server loggers; exceptions thrown by the custom error handler itself are isolated and logged so delivery continues.
 
 ### Recursion guard
 
-Handlers publishing further events is normal. An infinite cycle (A → B → A → …) is not: a release player would crash with an undebuggable stack overflow. In the editor and development builds, the bus tracks publish depth per thread. Past depth 64 it logs one error naming the event type and cancels the rest of that event chain, so even fan-out loops (several listeners re-publishing) unwind in linear time instead of freezing. The guard is compiled out of release builds entirely.
+In builds defining `UNITY_EDITOR`, `UNITY_ASSERTIONS`, or `UNITY_ENABLE_CHECKS` (Editor, Unity `6000.6+` `Checked`/`Debug` Managed Code Variants, and Unity `2022.3`..`6000.5` Development builds), `EventBus` tracks per-thread publish depth across all buses. Exceeding depth `64` logs one error naming the event type and cancels remaining publishes in that chain so fan-out loops (`A -> B -> A -> ...`) unwind in linear time. The guard compiles out of Release builds with zero runtime instructions and zero `UAC0009` deprecation warnings.
 
-### Threading and async
+### Threading and cross-platform safety
 
-All members are thread-safe. Subscription changes serialize on one internal lock that is never held while handlers run, so handlers can publish, subscribe and unsubscribe re-entrantly without deadlocks. Handlers run on whichever thread called `Publish`; most Unity APIs must only be touched from the main thread. As with C# events, a publish already running on another thread may still deliver one last event to a listener that has just unsubscribed, so handlers invoked from background threads should tolerate that. `async` code can publish normally, since the bus never blocks on or awaits handler code.
-
-### Platform support
-
-The implementation is pure C# against .NET Standard 2.1 (`Interlocked`, `Volatile`, `lock`, `[ThreadStatic]`), with no reflection, runtime code generation or platform-specific calls. It behaves identically under Mono and IL2CPP on desktop, mobile, consoles and WebGL (where, without threads, the synchronization never contends), and needs no `link.xml` or `[Preserve]` attributes under managed code stripping.
+All public members are thread-safe. Mutations serialize under one internal lock never held while invoking handlers, allowing re-entrant `Publish`, `Subscribe`, and `Unsubscribe` without deadlock. `HasListeners<TEvent>()` checks `ListenerSnapshot.Count > 0` atomically without locks. On background threads, `UnityMainThread.IsCurrentRelaxed` skips main-thread-affine `UnityEngine.Object` native checks without adding a memory fence; on single-threaded WebGL player builds it compiles to a constant `true`. The package uses pure `.NET Standard 2.1` C# 9.0 with zero reflection activation, zero P/Invoke, and zero `link.xml` / `[Preserve]` requirements across Desktop, Mobile, WebGL, Console, and headless Dedicated Servers.
 
 ### Event Debugger window
 
-**Window ▸ Analysis ▸ Event Debugger** shows a live trace of every bus in the session. Each publish shows who fired which event and, unless the filter shows a single bus, names its bus at the end of the row, followed by a row per listener that received it. Events published from inside a handler are indented one level deeper, so chain reactions read as a tree, even when a handler publishes onto another bus, and each root publish starts a new block separated by a divider.
+`Window -> Analysis -> Event Debugger` displays live publish and delivery chains across all active buses.
 
-1. **Record** pauses or resumes capture. Buses report to the window only while it is open and recording, so a closed or paused window costs the publish path one flag check.
-2. **Clear on Play** discards the trace when entering Play Mode, like the Console. **Clear** discards it at any time.
-3. **Search** filters rows by event, publisher or listener name.
-4. **Bus filter** shows one bus at a time. Buses appear as "EventBus 1", "EventBus 2", … in creation order, or under a name set with `SetDebugName`. Buses sharing a name are filtered together, and a `/` in a name groups buses into submenus. Disposed buses stay listed, marked as such, while the trace still holds their rows.
-5. The list is virtualized: only visible rows exist, the newest 10,000 entries are kept, and the view follows new events until you scroll up, resuming once you scroll back to the bottom. Resizing or re-docking the window never stops it from following.
-6. Colors follow the editor's Light or Dark theme.
-
-All of the instrumentation behind the window is compiled only in the editor. Player builds, including development builds, contain none of it, and `SetDebugName` calls are stripped from them by the compiler.
+1. Record gate: buses trace only while at least one window is open and recording; closed or paused windows cost one `Volatile.Read` flag check per publish in Editor and `0` instructions in player builds.
+2. Clear and Clear on Play: discards retained rows on demand or when exiting Edit Mode before `Awake`/`OnEnable` runs.
+3. Search and bus filter: filters rows by event, publisher, or listener type name and scopes to one bus name (`/` groups names into submenus; disposed buses remain selectable until their rows evict or clear).
+4. Bounded virtualized list: retains the newest `10,000` entries in a ring buffer with fixed-height UI Toolkit virtualization, scroll-follow preservation across resizes, and Light/Dark skin support.

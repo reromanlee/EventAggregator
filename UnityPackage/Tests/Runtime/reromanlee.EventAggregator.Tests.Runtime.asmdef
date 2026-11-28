@@ -1,5 +1,5 @@
 {
-    "name": "reromanlee.EventAggregator.Tests",
+    "name": "reromanlee.EventAggregator.Tests.Runtime",
     "rootNamespace": "reromanlee.EventAggregator.Tests",
     "references": [
         "reromanlee.EventAggregator",
