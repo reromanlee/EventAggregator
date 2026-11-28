@@ -4,10 +4,10 @@ using System.Runtime.CompilerServices;
 namespace reromanlee.EventAggregator
 {
     /// <summary>
-    /// Compares instances by reference, ignoring any <see cref="object.Equals(object)"/> override, so listener
-    /// identity cannot be confused by value-equality types or Unity's destroyed-object equality.
+    /// Compares reference-type listeners strictly by object identity, bypassing <see cref="object.Equals(object)"/>
+    /// overrides and Unity's destroyed-object equality operator.
     /// </summary>
-    /// <typeparam name="T">The reference type to compare.</typeparam>
+    /// <typeparam name="T">Reference type to compare.</typeparam>
     internal sealed class IdentityComparer<T> : IEqualityComparer<T> where T : class
     {
         public static readonly IdentityComparer<T> Instance = new();
@@ -16,14 +16,14 @@ namespace reromanlee.EventAggregator
         {
         }
 
-        public bool Equals(T x, T y)
+        public bool Equals(T left, T right)
         {
-            return ReferenceEquals(x, y);
+            return ReferenceEquals(left, right);
         }
 
-        public int GetHashCode(T obj)
+        public int GetHashCode(T instance)
         {
-            return RuntimeHelpers.GetHashCode(obj);
+            return RuntimeHelpers.GetHashCode(instance);
         }
     }
 }

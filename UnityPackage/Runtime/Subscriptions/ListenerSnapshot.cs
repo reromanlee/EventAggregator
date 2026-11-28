@@ -3,16 +3,16 @@ using System;
 namespace reromanlee.EventAggregator
 {
     /// <summary>
-    /// An immutable view of one event type's subscriptions: the array to dispatch from and how many of its slots
-    /// are in use. Publishing it as one reference lets a reader see a consistent array and count without a second
-    /// memory fence, which matters under IL2CPP, where every volatile read is a full fence.
+    /// Immutable view pairing one event type's subscription array with its active prefix length.
+    /// Publishing the pair as one reference guarantees readers observe a consistent array and length
+    /// without a second IL2CPP memory fence.
     /// </summary>
-    /// <typeparam name="TEvent">The event type the subscriptions handle.</typeparam>
+    /// <typeparam name="TEvent">Event type handled by the subscriptions.</typeparam>
     internal sealed class ListenerSnapshot<TEvent>
     {
         public static readonly ListenerSnapshot<TEvent> Empty = new(Array.Empty<Subscription<TEvent>>(), 0);
 
-        /// <summary>Slots beyond <see cref="Count"/> belong to later snapshots; null slots are removed listeners.</summary>
+        /// <summary>Slots at or beyond <see cref="Count"/> belong to later snapshots; null slots are removed listeners.</summary>
         public readonly Subscription<TEvent>[] Subscriptions;
 
         public readonly int Count;

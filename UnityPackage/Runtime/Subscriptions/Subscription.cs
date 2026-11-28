@@ -1,25 +1,24 @@
 namespace reromanlee.EventAggregator
 {
     /// <summary>
-    /// One listener's subscription to one event type. Every listener array that contains it shares this
-    /// instance, so deactivating it stops delivery even from a publish that is already in progress.
+    /// Shared subscription record for one listener on one event type. All snapshots referencing the listener
+    /// share this node so deactivation stops in-flight deliveries immediately on the calling thread.
     /// </summary>
-    /// <typeparam name="TEvent">The event type the listener handles.</typeparam>
+    /// <typeparam name="TEvent">Event type handled by the listener.</typeparam>
     internal sealed class Subscription<TEvent>
     {
         public readonly IEventListener<TEvent> Listener;
 
         /// <summary>
-        /// The listener as a Unity object, or null for plain C# listeners. Resolved once at subscribe time so
-        /// the publish path can detect destroyed listeners without a type check per delivery.
+        /// Cached Unity object reference, or null for plain C# listeners, avoiding a type cast per delivery.
         /// </summary>
         public readonly UnityEngine.Object UnityObject;
 
-        /// <summary>Slot in the owning group's current array. Only read or written under the bus lock.</summary>
+        /// <summary>Current slot index inside the owning group array; accessed strictly under the bus lock.</summary>
         public int Index;
 
-        // Deliberately not volatile: the publish path reads it after the bus's single acquire, and IL2CPP would turn
-        // a volatile read into a full fence per delivery. Same-thread unsubscription is always seen immediately.
+        // Deliberately non-volatile: readers already executed the bus's acquire fence, and a volatile read
+        // would emit a full IL2CPP memory fence per listener. Same-thread deactivation is always visible at once.
         private bool isActive = true;
 
         public Subscription(IEventListener<TEvent> listener, int index)
@@ -31,8 +30,12 @@ namespace reromanlee.EventAggregator
 
         public bool IsActive => isActive;
 
-        /// <summary>True when the listener is a Unity object whose native counterpart has been destroyed.</summary>
-        public bool IsDestroyed => UnityObject is not null && UnityObject == null;
+        /// <summary>
+        /// True when the listener is a destroyed Unity object checked on the Unity main thread.
+        /// Plain C# listeners short-circuit on the first null check; off-main-thread publishes skip
+        /// main-thread-affine native liveness checks without adding an IL2CPP memory fence.
+        /// </summary>
+        public bool IsDestroyed => UnityObject is not null && UnityMainThread.IsCurrentRelaxed && UnityObject == null;
 
         public void Deactivate()
         {

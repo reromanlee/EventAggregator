@@ -3,9 +3,14 @@ using System.Threading;
 namespace reromanlee.EventAggregator
 {
     /// <summary>
-    /// Hands out small, process-wide unique indices for event types, so a bus finds the listeners of an
-    /// event type with a plain array read instead of hashing <see cref="System.Type"/> on every publish.
+    /// Assigns dense, process-wide integer indices per event type so <see cref="IEventBus.Publish{TEvent}"/>
+    /// resolves listener groups by array offset instead of hashing <see cref="System.Type"/>.
     /// </summary>
+    /// <remarks>
+    /// Never reset <see cref="lastIndex"/> on <c>SubsystemRegistration</c>: generic static fields
+    /// (<see cref="EventTypeIndex{TEvent}.Value"/>) persist across Play Mode entries when Domain Reload is
+    /// disabled, so resetting the counter would cause duplicate indices and invalid casts.
+    /// </remarks>
     internal static class EventTypeIndex
     {
         private static int lastIndex = -1;
@@ -17,9 +22,9 @@ namespace reromanlee.EventAggregator
     }
 
     /// <summary>
-    /// The index of <typeparamref name="TEvent"/>, assigned once by the thread-safe type initializer on first use.
+    /// Monotonic index of <typeparamref name="TEvent"/>, initialized once per AppDomain by the thread-safe type constructor.
     /// </summary>
-    /// <typeparam name="TEvent">The event type.</typeparam>
+    /// <typeparam name="TEvent">Event type.</typeparam>
     internal static class EventTypeIndex<TEvent>
     {
         internal static readonly int Value = EventTypeIndex.Next();

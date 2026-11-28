@@ -1,26 +1,20 @@
 namespace reromanlee.EventAggregator
 {
     /// <summary>
-    /// Receives events of type <typeparamref name="TEvent"/> published through an <see cref="IEventBus"/>.
-    /// Implement this interface and pass the instance to <see cref="IEventBus.Subscribe{TEvent}"/> to start
-    /// receiving events, and to <see cref="IEventBus.Unsubscribe{TEvent}"/> to stop.
+    /// Consumer contract for events of type <typeparamref name="TEvent"/> published via <see cref="IEventBus"/>.
     /// </summary>
     /// <remarks>
-    /// A single class may implement this interface multiple times to handle several event types. The type
-    /// parameter is contravariant, so a listener of a base event type can be subscribed explicitly where a
-    /// listener of a derived reference type is expected.
+    /// Contravariant in <typeparamref name="TEvent"/> so a base-event listener may be explicitly subscribed to
+    /// a derived reference-type event. Implementations must be reference types (classes).
     /// </remarks>
-    /// <typeparam name="TEvent">The type of event this listener handles.</typeparam>
+    /// <typeparam name="TEvent">Event payload type handled by this listener.</typeparam>
     public interface IEventListener<in TEvent>
     {
         /// <summary>
-        /// Invoked by the event bus for every published event of type <typeparamref name="TEvent"/>.
+        /// Handles one published <typeparamref name="TEvent"/> synchronously on the publishing thread.
+        /// Exceptions are isolated by the bus so other listeners still execute.
         /// </summary>
-        /// <remarks>
-        /// Runs synchronously on the publishing thread. Exceptions thrown here are caught and logged by the bus,
-        /// so a faulty listener cannot prevent other listeners from receiving the event.
-        /// </remarks>
-        /// <param name="eventData">The published event payload.</param>
-        void Handle(TEvent eventData);
+        /// <param name="payload">Published event payload.</param>
+        void Handle(TEvent payload);
     }
 }

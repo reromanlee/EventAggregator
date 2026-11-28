@@ -5,51 +5,47 @@ using System.Threading;
 namespace reromanlee.EventAggregator
 {
     /// <summary>
-    /// Non-generic view of <see cref="EventListeners{TEvent}"/> so a bus can keep groups of different event
-    /// types in one array and release them uniformly on dispose.
+    /// Non-generic control surface over <see cref="EventListeners{TEvent}"/> for uniform bus disposal.
     /// </summary>
     internal interface IEventListeners
     {
-        /// <summary>Deactivates every subscription and releases all listeners.</summary>
+        /// <summary>Deactivates every subscription and releases all listener references.</summary>
         void Clear();
     }
 
     /// <summary>
-    /// The listeners subscribed to one event type, kept in an append-only array that publishers read through an
-    /// immutable <see cref="ListenerSnapshot{TEvent}"/> without locking or allocating.
+    /// Subscriptions for one event type stored in an append-only array exposed via immutable
+    /// <see cref="ListenerSnapshot{TEvent}"/> instances for lock-free, allocation-free publishing.
     /// </summary>
     /// <remarks>
-    /// <para>Subscribing appends into spare capacity and publishes a new snapshot. Unsubscribing deactivates the
-    /// subscription and clears its slot, which releases the listener immediately and leaves a hole. Holes are
-    /// compacted into a fresh array once they outnumber live subscriptions, so every mutation is amortized O(1)
-    /// and bursts of thousands of subscriptions produce linear, not quadratic, garbage.</para>
-    /// <para>Within one array a slot is written once and afterwards only cleared, and compaction always starts a
-    /// new array, so a publish iterating any snapshot visits each live listener at most once and never one added
-    /// after it started. Mutating members must be called under the owning bus's lock. <see cref="Snapshot"/> and
-    /// <see cref="ActiveCount"/> may be read from any thread after the bus's acquire read of its group array.</para>
+    /// Mutations run strictly under the owning bus lock. Slots in one array are written once and only cleared
+    /// on removal, and compaction always allocates a fresh array, so active publishers never visit newcomers or
+    /// duplicate listeners. Compacting when holes exceed live listeners keeps subscribe and unsubscribe amortized O(1).
     /// </remarks>
-    /// <typeparam name="TEvent">The event type this group's listeners handle.</typeparam>
+    /// <typeparam name="TEvent">Event type handled by this group.</typeparam>
     internal sealed class EventListeners<TEvent> : IEventListeners
     {
         private const int MinimumCapacity = 4;
 
-        // Up to this many listeners a linear scan beats hashing; above it, duplicate checks and removals
-        // switch to a lookup so large groups stay O(1) per mutation.
+        // Linear scan beats dictionary hashing up to 8 listeners; larger groups promote to an identity hash map.
         private const int LookupThreshold = 8;
 
-        // Written with release semantics; read plainly by publishers, whose preceding acquire orders the read.
+        // Written with release semantics; read plainly after the owning bus's acquire barrier on groups.
         private ListenerSnapshot<TEvent> snapshot = ListenerSnapshot<TEvent>.Empty;
         private int activeCount;
         private int holeCount;
         private Dictionary<IEventListener<TEvent>, Subscription<TEvent>> lookup;
 
-        /// <summary>The subscriptions to dispatch to. Never null.</summary>
+        /// <summary>Current immutable dispatch view. Never null.</summary>
         public ListenerSnapshot<TEvent> Snapshot => snapshot;
 
-        /// <summary>The number of subscribed listeners.</summary>
-        public int ActiveCount => activeCount;
+        /// <summary>
+        /// Atomic lock-free presence flag: <see cref="Reset"/> restores <see cref="ListenerSnapshot{TEvent}.Empty"/>
+        /// whenever <see cref="activeCount"/> reaches zero, so <c>snapshot.Count &gt; 0</c> matches active presence.
+        /// </summary>
+        public bool HasActiveListeners => snapshot.Count > 0;
 
-        /// <summary>Subscribes a listener unless it is already subscribed. Returns false on a duplicate.</summary>
+        /// <summary>Adds a listener unless already present. Returns false on duplicate.</summary>
         public bool Add(IEventListener<TEvent> listener)
         {
             if (Find(listener) != null)
@@ -66,8 +62,8 @@ namespace reromanlee.EventAggregator
 
             Subscription<TEvent> subscription = new(listener, count);
             subscriptions[count] = subscription;
-            Publish(subscriptions, count + 1);
             activeCount++;
+            PublishSnapshot(subscriptions, count + 1);
 
             if (lookup != null)
             {
@@ -80,14 +76,14 @@ namespace reromanlee.EventAggregator
             return true;
         }
 
-        /// <summary>Unsubscribes a listener. Returns false when it was not subscribed.</summary>
+        /// <summary>Removes a listener by reference identity. Returns false when absent.</summary>
         public bool Remove(IEventListener<TEvent> listener)
         {
             Subscription<TEvent> subscription = Find(listener);
             return subscription != null && Remove(subscription);
         }
 
-        /// <summary>Removes a subscription obtained during a publish. Returns false when it was already removed.</summary>
+        /// <summary>Removes a specific subscription node. Returns false when already deactivated.</summary>
         public bool Remove(Subscription<TEvent> subscription)
         {
             if (!subscription.IsActive)
@@ -106,17 +102,17 @@ namespace reromanlee.EventAggregator
             }
 
             Subscription<TEvent>[] subscriptions = snapshot.Subscriptions;
-            int index = subscription.Index;
-            if ((uint)index < (uint)subscriptions.Length && ReferenceEquals(subscriptions[index], subscription))
+            int slotIndex = subscription.Index;
+            if ((uint)slotIndex < (uint)subscriptions.Length && ReferenceEquals(subscriptions[slotIndex], subscription))
             {
-                subscriptions[index] = null;
+                subscriptions[slotIndex] = null;
                 holeCount++;
             }
 
             if (holeCount > activeCount)
             {
                 Subscription<TEvent>[] compacted = Compact(Math.Max(MinimumCapacity, activeCount * 2), out int count);
-                Publish(compacted, count);
+                PublishSnapshot(compacted, count);
             }
             return true;
         }
@@ -125,9 +121,9 @@ namespace reromanlee.EventAggregator
         {
             Subscription<TEvent>[] subscriptions = snapshot.Subscriptions;
             int count = snapshot.Count;
-            for (int i = 0; i < count; i++)
+            for (int index = 0; index < count; index++)
             {
-                subscriptions[i]?.Deactivate();
+                subscriptions[index]?.Deactivate();
             }
             activeCount = 0;
             Reset();
@@ -142,9 +138,9 @@ namespace reromanlee.EventAggregator
 
             Subscription<TEvent>[] subscriptions = snapshot.Subscriptions;
             int count = snapshot.Count;
-            for (int i = 0; i < count; i++)
+            for (int index = 0; index < count; index++)
             {
-                Subscription<TEvent> subscription = subscriptions[i];
+                Subscription<TEvent> subscription = subscriptions[index];
                 if (subscription != null && ReferenceEquals(subscription.Listener, listener))
                 {
                     return subscription;
@@ -153,16 +149,16 @@ namespace reromanlee.EventAggregator
             return null;
         }
 
-        /// <summary>Copies live subscriptions, in order, into a new array. The caller publishes it.</summary>
+        /// <summary>Copies active subscriptions in order into a fresh array; caller publishes the snapshot.</summary>
         private Subscription<TEvent>[] Compact(int capacity, out int count)
         {
             Subscription<TEvent>[] current = snapshot.Subscriptions;
             int used = snapshot.Count;
             Subscription<TEvent>[] next = new Subscription<TEvent>[capacity];
             count = 0;
-            for (int i = 0; i < used; i++)
+            for (int index = 0; index < used; index++)
             {
-                Subscription<TEvent> subscription = current[i];
+                Subscription<TEvent> subscription = current[index];
                 if (subscription != null)
                 {
                     subscription.Index = count;
@@ -173,8 +169,8 @@ namespace reromanlee.EventAggregator
             return next;
         }
 
-        /// <summary>Release semantics: a publisher that sees the snapshot also sees every slot it covers.</summary>
-        private void Publish(Subscription<TEvent>[] subscriptions, int count)
+        /// <summary>Release write ensuring publishers observing the snapshot see all populated slots.</summary>
+        private void PublishSnapshot(Subscription<TEvent>[] subscriptions, int count)
         {
             Volatile.Write(ref snapshot, new ListenerSnapshot<TEvent>(subscriptions, count));
         }
@@ -186,9 +182,9 @@ namespace reromanlee.EventAggregator
 
             Subscription<TEvent>[] subscriptions = snapshot.Subscriptions;
             int count = snapshot.Count;
-            for (int i = 0; i < count; i++)
+            for (int index = 0; index < count; index++)
             {
-                Subscription<TEvent> subscription = subscriptions[i];
+                Subscription<TEvent> subscription = subscriptions[index];
                 if (subscription != null)
                 {
                     lookup.Add(subscription.Listener, subscription);
@@ -196,7 +192,7 @@ namespace reromanlee.EventAggregator
             }
         }
 
-        /// <summary>Drops the array and lookup once the group is empty so an idle event type holds no memory.</summary>
+        /// <summary>Releases backing arrays and lookup when empty so idle event types retain minimal memory.</summary>
         private void Reset()
         {
             Volatile.Write(ref snapshot, ListenerSnapshot<TEvent>.Empty);
