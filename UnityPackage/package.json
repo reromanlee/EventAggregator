@@ -1,10 +1,11 @@
 {
   "name": "com.reromanlee.eventaggregator",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "displayName": "EventAggregator",
-  "description": "A minimal, allocation-free, type-keyed publish/subscribe event bus for Unity. Producers publish plain C# objects or structs; listeners subscribe per event type. No reflection, no code generation, no dependencies - two interfaces and one class.",
+  "description": "Type-keyed publish/subscribe event bus for Unity with 0 B lock-free single-fence publishing, amortized O(1) subscriptions, cross-platform safety, and zero dependencies.",
   "unity": "2022.3",
   "license": "MIT",
+  "licensesUrl": "https://github.com/reromanlee/EventAggregator/blob/main/LICENSE.md",
   "documentationUrl": "https://github.com/reromanlee/EventAggregator#readme",
   "changelogUrl": "https://github.com/reromanlee/EventAggregator/blob/main/CHANGELOG.md",
   "keywords": [
@@ -14,17 +15,16 @@
     "pubsub",
     "messaging"
   ],
-  "licensesUrl": "https://github.com/reromanlee/EventAggregator/blob/main/LICENSE.md",
-  "samples": [
-    {
-      "displayName": "Getting Started",
-      "description": "Back-to-back matches on application, user interface and per-match buses: injecting buses before OnEnable, chained events, presenters bridging buses, and tearing a scoped bus down, all visible in the Event Debugger.",
-      "path": "Samples~/GettingStarted"
-    }
-  ],
   "author": {
     "name": "Roman Likhadievski",
     "url": "https://github.com/reromanlee",
     "email": "contact@reromanlee.com"
-  }
+  },
+  "samples": [
+    {
+      "displayName": "Getting Started",
+      "description": "Self-contained GettingStarted.unity scene demonstrating application, user interface, and per-match scoped buses, chained cross-bus presenters, deterministic teardown, and live Event Debugger tracing.",
+      "path": "Samples~/GettingStarted"
+    }
+  ]
 }

@@ -1,10 +1,10 @@
 ### Usage
 
-Everything beyond the README quick start: where the bus lives, how listeners subscribe, and what the bus tells you when something is off. The importable **Getting Started** sample (Package Manager ▸ EventAggregator ▸ Samples) shows these patterns in a running scene.
+Composition root ownership, payload design, subscription lifecycle, custom error routing, and debugging patterns for `EventAggregator` `2.0.0`. Import the Getting Started sample (`Package Manager -> EventAggregator -> Samples`, scene `GettingStarted.unity`) for a running multi-bus reference.
 
-### Owning the bus
+### Owning scoped buses
 
-Create one `EventBus` at your composition root, share it through `IEventBus`, and dispose it on shutdown. A bootstrap MonoBehaviour works:
+Create `EventBus` instances at the lowest common composition root, expose them as `IEventBus`, and call `Dispose` on teardown. Scoped buses cost ~`270 B`, making per-scene, per-match, or per-screen buses preferable to one global bus.
 
 ```csharp
 using reromanlee.EventAggregator;
@@ -12,30 +12,37 @@ using UnityEngine;
 
 public sealed class GameBootstrap : MonoBehaviour
 {
-    private EventBus eventBus;
+    private EventBus gameplayBus;
 
     private void Awake()
     {
-        eventBus = new EventBus();
-        eventBus.SetDebugName("Gameplay"); // Event Debugger label; stripped from player builds
-
-        // Hand eventBus (as IEventBus) to your systems here, before they are enabled.
+        gameplayBus = new EventBus();
+        gameplayBus.SetDebugName("Gameplay");
     }
 
     private void OnDestroy()
     {
-        eventBus.Dispose();
+        gameplayBus.Dispose();
     }
 }
 ```
 
-With a dependency injection container, register it as a singleton bound to its interfaces; containers that dispose `IDisposable` singletons also dispose the bus. For example, `builder.Register<EventBus>(Lifetime.Singleton).AsImplementedInterfaces();` in VContainer, or `Container.BindInterfacesTo<EventBus>().AsSingle();` in Zenject.
+With dependency injection containers, register `EventBus` as a scoped or singleton binding implementing `IEventBus` and `IDisposable` (for example `builder.Register<EventBus>(Lifetime.Singleton).AsImplementedInterfaces();` in VContainer).
 
-**Scoped buses are cheap.** A bus costs a few hundred bytes, so a bus per scene, per UI screen or per entity is a reasonable way to keep unrelated events apart.
+### Custom error handling for telemetry or dedicated servers
 
-### Defining events
+Pass an `Action<Exception, object>` to `new EventBus(errorHandler)` to capture listener exceptions in crash reporters or headless server loggers instead of only `Debug.LogException`. The handler runs exclusively inside `catch` (`0 B` happy-path cost), and exceptions thrown by the handler itself are caught and logged so remaining listeners still execute.
 
-Prefer small `readonly struct`s: they flow through the bus without boxing or garbage. Use a sealed class when the payload is large or shared.
+```csharp
+EventBus serverBus = new EventBus((exception, listener) =>
+{
+    Telemetry.ReportException(exception, listener.GetType().FullName);
+});
+```
+
+### Defining event payloads
+
+Prefer small `readonly struct` payloads for zero boxing and `0 B` publishing. Use sealed reference types only when payloads are large or shared.
 
 ```csharp
 public readonly struct DamageDealt
@@ -51,11 +58,11 @@ public readonly struct DamageDealt
 }
 ```
 
-The type argument selects the listeners, and the compiler infers it from the argument's static type: `Publish(baseTypedVariable)` publishes as the base type. Pass the type explicitly, `Publish<DamageDealt>(...)`, when in doubt.
+`Publish<TEvent>` matches the compile-time type argument inferred from the variable's static type. Pass the type argument explicitly (`Publish<DamageDealt>(value)`) whenever publishing through a base reference.
 
-### Listening
+### Subscribing and unsubscribing
 
-Implement `IEventListener<TEvent>` and pair `Subscribe` with `Unsubscribe`. For MonoBehaviours, `OnEnable`/`OnDisable` is the most robust pairing, because a disabled object then never handles events:
+Pair `Subscribe` with `Unsubscribe` symmetrically (`OnEnable`/`OnDisable` for `MonoBehaviour`, construction/`Dispose` for plain C# services). Listeners must be reference types.
 
 ```csharp
 public sealed class HealthBar : MonoBehaviour, IEventListener<DamageDealt>, IEventListener<HealthRestored>
@@ -66,7 +73,6 @@ public sealed class HealthBar : MonoBehaviour, IEventListener<DamageDealt>, IEve
 
     private void OnEnable()
     {
-        // A class listening to several event types must name the type explicitly.
         eventBus.Subscribe<DamageDealt>(this);
         eventBus.Subscribe<HealthRestored>(this);
     }
@@ -77,20 +83,14 @@ public sealed class HealthBar : MonoBehaviour, IEventListener<DamageDealt>, IEve
         eventBus.Unsubscribe<HealthRestored>(this);
     }
 
-    public void Handle(DamageDealt eventData) { /* ... */ }
-    public void Handle(HealthRestored eventData) { /* ... */ }
+    public void Handle(DamageDealt payload) { /* update bar */ }
+    public void Handle(HealthRestored payload) { /* update bar */ }
 }
 ```
 
-Plain C# services subscribe when they start and unsubscribe in their own `Dispose`. Listeners must be classes.
+### Publishing and listener guards
 
-### Publishing
-
-```csharp
-eventBus.Publish(new DamageDealt(targetId, 12.5f));
-```
-
-When building an event is expensive, typically a class payload with collections, check for listeners first; the check is lock-free and allocation-free:
+Gate expensive payload construction behind `HasListeners<TEvent>()`, which is lock-free and allocates `0 B`:
 
 ```csharp
 if (eventBus.HasListeners<LevelReport>())
@@ -99,22 +99,21 @@ if (eventBus.HasListeners<LevelReport>())
 }
 ```
 
-Handlers run synchronously on the publishing thread. When publishing from a background thread or a thread-pool `async` continuation, marshal Unity API work back to the main thread yourself.
+Handlers run synchronously on the publishing thread. Marshal Unity scene/transform calls back to the main thread when publishing from worker threads or thread-pool continuations.
 
-### Debugging
+### Diagnostics and Event Debugger
 
-Open **Window ▸ Analysis ▸ Event Debugger** and enter Play Mode. Name your buses with `SetDebugName` so the bus filter and the bus shown on each publish row read clearly. Toggle **Record** off while profiling to remove the editor tracing cost entirely.
+Open `Window -> Analysis -> Event Debugger` and enter Play Mode. Use `SetDebugName` (`"Gameplay/Combat"`) to group buses into filter submenus; calls compile away in player builds. Toggle Record off while profiling.
 
-The bus reports problems in the Console instead of failing silently:
+| Diagnostic message | Cause and build scope |
+| --- | --- |
+| Listener exception (or `errorHandler`) | `Handle` threw; isolated so subsequent listeners still execute. All builds. |
+| `... is already subscribed to ...; duplicate subscription ignored.` | Duplicate `Subscribe` for the same instance and `TEvent`. All builds. |
+| `... is already destroyed and was not subscribed to ...` | Destroyed `UnityEngine.Object` passed to `Subscribe` on main thread. Editor and checked/dev builds. |
+| `... was destroyed while still subscribed to ...` | Subscribed `UnityEngine.Object` was destroyed without `Unsubscribe`; auto-pruned on main-thread `Publish`. Editor and checked/dev builds. |
+| `... was published on a disposed EventBus and ignored.` | Publish after `Dispose` (teardown order); logged once atomically per bus. Editor and checked/dev builds. |
+| `Publish depth exceeded 64 while publishing ...` | Runaway recursive publish cycle; remaining chain cancelled. Editor and checked/dev builds. |
 
-| Message | Meaning |
-|---|---|
-| Listener exceptions (logged with their original stack trace) | A `Handle` call threw. Other listeners still received the event. |
-| "… is already subscribed to …; duplicate subscription ignored." | The same instance subscribed twice to the same event type, usually a missing `Unsubscribe`. |
-| "… was destroyed while still subscribed to … and has been unsubscribed automatically." | A destroyed MonoBehaviour or ScriptableObject never unsubscribed. Unsubscribe in `OnDisable` or `OnDestroy`. Editor and development builds only. |
-| "… was published on a disposed EventBus and ignored." | An object outlived the bus's owner, usually a publish from `OnDisable`/`OnDestroy` during teardown. Logged once per bus. Editor and development builds only. |
-| "Publish depth exceeded 64 while publishing …" | Listeners publish events that trigger each other forever. The rest of that chain was cancelled. Editor and development builds only. |
+### Testing consumer systems
 
-### Testing your code
-
-Depend on `IEventBus` in your systems so tests can pass any implementation. A real `EventBus` is usually the simplest test double: create one per test, subscribe a recording listener, and dispose it in teardown.
+Inject `IEventBus` into domain systems and instantiate a fresh `EventBus` per unit test with a recording listener, disposing it in teardown.

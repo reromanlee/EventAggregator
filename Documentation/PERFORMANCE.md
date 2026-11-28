@@ -1,60 +1,60 @@
 ### Performance
 
-How much EventAggregator costs, measured on real Unity runtimes. Numbers are best-of-five averages over one million publishes of a small struct event to listeners that add a field to a sum.
+Measured runtime costs across Unity IL2CPP and Mono runtimes. Timings are best-of-five averages across `1,000,000` publishes of a small `readonly struct` payload to listeners accumulating an integer field.
 
-### Test setup
+### Measurement environment
 
-1. **IL2CPP:** Unity 6000.0.85f1 Windows x64 release player, managed stripping High, Intel Core i7-12700K.
-2. **Mono:** Unity 2022.3.62f3 editor in Play Mode with release code optimization, same machine.
-3. **Allocations and memory:** measured with exact byte counters on .NET 10 x64, whose object layout matches Unity's 64-bit runtimes; zero-allocation publishing is additionally verified in Unity by the test suite and in IL2CPP players.
+1. IL2CPP: Unity `6000.0.85f1` Windows x64 Release player, Managed Stripping Level `High`, Intel Core i7-12700K.
+2. Mono: Unity `2022.3.62f3` Editor Play Mode with Release code optimization on the same machine.
+3. Allocations: measured with exact byte counters on `.NET` x64 and verified at `0 B` in Unity via `Is.Not.AllocatingGCMemory()` and IL2CPP players.
 
-Expect several times higher absolute numbers on mobile and WebGL hardware. The relative shape stays the same.
+Absolute latencies scale higher on mobile and WebGL CPUs while preserving the linear per-listener profile.
 
-### Publishing
+### Publish hot path
 
-| Listeners | IL2CPP | Mono |
-|---|---|---|
-| 0 | 10 ns | 4 ns |
-| 1 | 13 ns | 16 ns |
-| 10 | 43 ns | 55 ns |
-| 100 | 316 ns | 376 ns |
+| Listeners | IL2CPP | Mono | Allocated |
+| --- | --- | --- | --- |
+| 0 | 10 ns | 4 ns | 0 B |
+| 1 | 13 ns | 16 ns | 0 B |
+| 10 | 43 ns | 55 ns | 0 B |
+| 100 | 316 ns | 376 ns | 0 B |
 
-Publishing allocates **0 bytes** in every case and never takes a lock. The fixed cost is one array read to find the event type's listeners. Each listener then adds roughly 3 to 4 ns: one interface call plus two checks, whether it was unsubscribed mid-publish and whether it is a destroyed Unity object.
+Fixed publish cost is one array lookup (`groups[EventTypeIndex<TEvent>.Value]`). Each live listener adds ~`3-4 ns`: one interface dispatch plus active-flag and destroyed-object checks. Plain C# listeners short-circuit `UnityObject is not null` without touching thread checks or native equality; single-threaded WebGL players constant-fold `UnityMainThread.IsCurrentRelaxed` to `true`.
 
-**One memory fence per publish.** IL2CPP compiles every volatile read into a full memory fence, which is a function call plus an `mfence` on x64 or a `dmb` on ARM. The publish path performs exactly one, regardless of listener count, and reads everything else in a consistent snapshot ordered by it. This matters most on ARM mobile devices, where fences are expensive.
+Single memory fence invariant: IL2CPP lowers every volatile read to a full fence (`mfence` on x64, `dmb` on ARM). `Publish<TEvent>` executes strictly `1` acquire read (`groups`) regardless of listener count and reads `ListenerSnapshot`, `Subscription.IsActive`, and `UnityMainThread.IsCurrentRelaxed` without additional barriers.
 
-### Subscribing and unsubscribing
+### Subscribe and unsubscribe scaling
 
 | Burst into one event type | IL2CPP | Mono | Allocated |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 1,000 subscribes | 0.31 ms | 0.20 ms | ~150 KB |
 | 5,000 subscribes | 2.3 ms | 1.1 ms | ~1 MB |
 | 5,000 unsubscribes | 0.58 ms | 0.34 ms | ~80 KB |
 
-Both operations are amortized O(1). A subscribe allocates its subscription (40 B) and a small snapshot (32 B), plus an occasional doubling of the group's array. An unsubscribe allocates nothing except an occasional compaction once holes outnumber live listeners. Garbage therefore grows linearly with the number of listeners, which keeps large spawn waves safe on WebGL, where the garbage collector can only run between frames.
+Both operations are amortized `O(1)`. One `Subscribe` allocates one `Subscription` (~`40 B`) and one `ListenerSnapshot` (~`32 B`) plus geometric array growth. `Unsubscribe` allocates `0 B` except periodic compaction when cleared slots exceed live listeners, keeping spawn-wave garbage linear on WebGL.
 
 ### Memory footprint
 
-| What | Approximate size |
-|---|---|
-| An `EventBus` with one event type and one listener | ~270 B |
-| Each additional event type on a bus | ~120 B plus one 8 B slot per event type index |
-| Each listener in a small group (up to 8) | ~50 B |
-| Each listener in a large group | ~70 B, including its hash lookup entry |
-| Each `Publish` | 0 B |
+| Item | Approximate size |
+| --- | --- |
+| `EventBus` with 1 event type and 1 listener | ~270 B |
+| Additional event type on a bus | ~120 B plus 8 B slot per type index |
+| Listener in small group (`<= 8`) | ~50 B |
+| Listener in large group (`> 8`) | ~70 B including identity map entry |
+| `Publish<TEvent>` call | 0 B |
 
-An empty event type, one whose listeners all unsubscribed, releases its arrays and lookup, so idle groups hold almost nothing. The bus holds strong references to listeners until they unsubscribe; destroyed Unity objects are released automatically on the next publish of their event type.
+Emptying an event type releases its backing array and identity lookup via `Reset()`. Destroyed Unity objects release automatically on the next main-thread publish of their event type.
 
-### Operation costs
+### Operation complexity summary
 
-| Operation | Cost |
-|---|---|
-| `Publish` | O(listeners), lock-free, one memory fence, 0 B |
-| `Subscribe` | Amortized O(1) under a short lock, ~72 B plus occasional growth |
-| `Unsubscribe` | Amortized O(1) under a short lock, 0 B plus occasional compaction |
-| `HasListeners` | O(1), lock-free, 0 B |
-| Struct events | Never boxed |
+| Operation | Complexity and bounds |
+| --- | --- |
+| `Publish<TEvent>` | `O(listeners)`, lock-free, `1` memory fence, `0 B` |
+| `Subscribe<TEvent>` | Amortized `O(1)` under short lock, ~`72 B` plus geometric growth |
+| `Unsubscribe<TEvent>` | Amortized `O(1)` under short lock, `0 B` plus amortized compaction |
+| `HasListeners<TEvent>` | `O(1)`, lock-free, `1` memory fence, `0 B` |
+| Value-type events | `0` boxing |
 
-### Editor overhead
+### Editor instrumentation cost
 
-With the Event Debugger window closed or paused, the editor adds one flag check per publish, so profiling in the editor matches player builds. While it is open and recording, each publish and delivery is appended to a bounded trace of 10,000 entries, and root publishes capture a stack trace to name their publisher. Pause recording while profiling. The editor and development builds also run the recursion guard, which costs a few thread-local reads per publish and is compiled out of release builds.
+When the Event Debugger window is closed or paused, Editor builds pay `1` `Volatile.Read` check per publish. While open and recording, entries append to a fixed `10,000`-element ring buffer and root publishes capture a `StackTrace` to identify the external publisher. Pause Record while profiling. Checked and Editor builds also execute the per-thread depth-64 recursion guard, which compiles out of Release player builds.
