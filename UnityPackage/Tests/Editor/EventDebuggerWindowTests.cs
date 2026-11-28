@@ -3,6 +3,8 @@ using System.Collections;
 using NUnit.Framework;
 using reromanlee.EventAggregator.Editor;
 using UnityEditor;
+using UnityEngine;
+using UnityEngine.Rendering;
 using UnityEngine.TestTools;
 using UnityEngine.UIElements;
 
@@ -24,6 +26,8 @@ namespace reromanlee.EventAggregator.Tests.Editor
         [UnityTest]
         public IEnumerator OpenWindow_RecordsAndListsPublishedEvents()
         {
+            Assume.That(SystemInfo.graphicsDeviceType, Is.Not.EqualTo(GraphicsDeviceType.Null), "Opening an EditorWindow requires a graphics device.");
+
             EventDebugger window = EditorWindow.GetWindow<EventDebugger>();
             EventBus bus = new();
             try
