@@ -5,8 +5,8 @@ using UnityEngine.UIElements;
 namespace reromanlee.EventAggregator.Editor
 {
     /// <summary>
-    /// One reusable, virtualized row of the trace. A publish reads "publisher fired event" and names its bus, a
-    /// delivery reads "event went to listener"; both are timestamped and indented by chain depth.
+    /// Reusable virtualized row for <see cref="EventDebugger"/> rendering timestamp, indentation guides,
+    /// publisher/event/listener labels, and optional bus badge.
     /// </summary>
     internal sealed class TraceRow : VisualElement
     {
@@ -22,7 +22,7 @@ namespace reromanlee.EventAggregator.Editor
         private readonly VisualElement busContainer = new();
         private readonly Label busLabel = new();
 
-        private float appliedTimeWidth;
+        private float appliedTimeWidthPixels;
         private bool isBusShown = true;
 
         public TraceRow()
@@ -37,20 +37,20 @@ namespace reromanlee.EventAggregator.Editor
             AddPart(this, trailingLabel, "trace-row__label");
             trailingLabel.AddToClassList("trace-row__label--trailing");
 
-            // The width cap sits on a plain container: Unity's text measurement applies a percentage max-width set
-            // on a label a second time, cutting bus names far shorter.
+            // Cap percentage max-width on the wrapper container because Unity text measurement applies
+            // percentage max-width twice when set directly on a Label.
             AddPart(this, busContainer, "trace-row__bus");
             AddPart(busContainer, busLabel, "trace-row__bus-name");
         }
 
-        /// <param name="entry">The trace entry to display.</param>
-        /// <param name="isChainStart">Draws a divider above the row to separate it from the previous chain.</param>
-        /// <param name="busName">Shown at the row's end; null shows nothing.</param>
-        /// <param name="timeWidth">Fixed width of the time column, so every row's tree lines up; 0 sizes it to its text.</param>
-        public void Bind(in EventBusDebugger.TraceEntry entry, bool isChainStart, string busName, float timeWidth)
+        /// <param name="entry">Trace entry to bind.</param>
+        /// <param name="isChainStart">Draws a top border separating distinct root chains.</param>
+        /// <param name="busName">Trailing bus label; null hides the badge.</param>
+        /// <param name="timeWidthPixels">Fixed timestamp width in pixels; 0 sizes dynamically.</param>
+        public void Bind(in EventBusDebugger.TraceEntry entry, bool isChainStart, string busName, float timeWidthPixels)
         {
             EnableInClassList("trace-row--chain-start", isChainStart);
-            SetTimeWidth(timeWidth);
+            SetTimeWidth(timeWidthPixels);
             timeLabel.text = new DateTime(entry.TimestampTicks, DateTimeKind.Utc).ToLocalTime().ToString(TimeFormat, CultureInfo.InvariantCulture);
             SetIndent(entry.Depth);
 
@@ -89,17 +89,16 @@ namespace reromanlee.EventAggregator.Editor
             }
         }
 
-        private void SetTimeWidth(float width)
+        private void SetTimeWidth(float widthPixels)
         {
-            if (width == appliedTimeWidth)
+            if (widthPixels == appliedTimeWidthPixels)
             {
                 return;
             }
-            appliedTimeWidth = width;
-            timeLabel.style.width = width > 0f ? new StyleLength(width) : new StyleLength(StyleKeyword.Null);
+            appliedTimeWidthPixels = widthPixels;
+            timeLabel.style.width = widthPixels > 0f ? new StyleLength(widthPixels) : new StyleLength(StyleKeyword.Null);
         }
 
-        /// <summary>Reuses guide elements so scrolling through rows of varying depth allocates nothing in steady state.</summary>
         private void SetIndent(int depth)
         {
             while (indent.childCount < depth)

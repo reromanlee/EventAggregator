@@ -1,17 +1,16 @@
+using System;
 using System.Collections.Generic;
 using UnityEditor;
 using UnityEditor.UIElements;
 using UnityEngine;
+using UnityEngine.Serialization;
 using UnityEngine.UIElements;
 
 namespace reromanlee.EventAggregator.Editor
 {
     /// <summary>
-    /// Live view of every <see cref="EventBus"/> in the session: which events fired, who published them, which
-    /// listeners received them, and how deep each chain reaction went. Rows are virtualized, so only the visible
-    /// ones exist however long the trace grows. The view follows new events until the user scrolls up, and
-    /// resumes following once scrolled back to the bottom. Buses report to it only while the window is open and
-    /// recording, so a closed or paused window costs the publish path a single flag check.
+    /// Virtualized live trace window inspecting every <see cref="EventBus"/> in the editor session: publishers,
+    /// delivered listeners, chain depth, and bus filters. Records only while open and enabled.
     /// </summary>
     internal sealed class EventDebugger : EditorWindow
     {
@@ -19,37 +18,38 @@ namespace reromanlee.EventAggregator.Editor
         private const string AllBusesChoice = "All Buses";
         private const string DisposedSuffix = " (disposed)";
 
-        // Assets are resolved by GUID so the window works wherever the package lives (registry, git, embedded)
-        // and survives layouts restored from older package versions.
+        // Resolved by GUID so assets load identically across registry, git, embedded, and upgraded layouts.
         private const string StyleSheetGuid = "3ade6b81fed3c69479eedbf8d28fece4";
         private const string IconForLightSkinGuid = "7231dbdc248b6ee44ab6c50fd0fad9e8";
         private const string IconForDarkSkinGuid = "1df4d2c5ce9f8da4d81e426bef126369";
 
-        private const int MaxRows = EventBusDebugger.Capacity;
-        private const int TrimChunk = MaxRows / 10;
+        private const int MaximumRowCount = EventBusDebugger.Capacity;
+        private const int TrimChunkSize = MaximumRowCount / 10;
         private const long PollIntervalMilliseconds = 100;
-        private const float RowHeight = 20f;
+        private const float RowHeightPixels = 20f;
+        private const float MinimumWindowWidthPixels = 480f;
+        private const float MinimumWindowHeightPixels = 200f;
 
-        // One time per digit: proportional editor fonts give digits different widths, and the time column is
-        // sized for the widest so every row's tree starts at the same position.
+        // One sample per digit to size the time column for the widest glyph in proportional editor fonts.
         private static readonly string[] TimeWidthSamples =
         {
             "00:00:00.000", "11:11:11.111", "22:22:22.222", "33:33:33.333", "44:44:44.444",
             "55:55:55.555", "66:66:66.666", "77:77:77.777", "88:88:88.888", "99:99:99.999",
         };
 
-        // Serialized so the window keeps its setup across domain reloads and editor restarts.
+        // Serialized across domain reloads and editor restarts.
         [SerializeField] private string selectedBusName = AllBusesChoice;
         [SerializeField] private string searchText = string.Empty;
         [SerializeField] private bool isRecordingEnabled = true;
-        [SerializeField] private bool clearOnPlay = true;
+        [FormerlySerializedAs("clearOnPlay")]
+        [SerializeField] private bool shouldClearOnPlay = true;
 
         private readonly List<EventBusDebugger.TraceEntry> retainedEntries = new();
         private readonly List<EventBusDebugger.TraceEntry> visibleEntries = new();
         private readonly List<EventBusDebugger.TraceEntry> pendingEntries = new();
-        private readonly List<EventBusDebugger.BusInfo> buses = new();
+        private readonly List<EventBusDebugger.BusSnapshot> buses = new();
 
-        // Remembers every bus name seen, so rows keep filtering correctly after their bus is forgotten by the hub.
+        // Retains bus names seen in the session so historical rows keep filtering after hub pruning.
         private readonly Dictionary<int, string> busNamesById = new();
         private readonly List<(string Name, bool IsDisposed)> busMenuItems = new();
         private readonly List<(string Name, bool IsDisposed)> nextBusMenuItems = new();
@@ -59,10 +59,9 @@ namespace reromanlee.EventAggregator.Editor
         private ToolbarMenu busMenu;
         private Label emptyLabel;
         private Label timeProbe;
-        private float timeColumnWidth;
+        private float timeColumnWidthPixels;
 
-        // Follow intent changes only through user scrolling, never through layout, so resizing, re-docking or a
-        // delayed layout pass cannot silently stop the view from following new events.
+        // Follow intent mutates strictly on user scrolling, never on layout geometry callbacks.
         private bool isFollowing = true;
         private bool isScrollingProgrammatically;
 
@@ -81,7 +80,7 @@ namespace reromanlee.EventAggregator.Editor
         {
             Texture2D icon = LoadAsset<Texture2D>(EditorGUIUtility.isProSkin ? IconForDarkSkinGuid : IconForLightSkinGuid);
             titleContent = new GUIContent(WindowTitle, icon);
-            minSize = new Vector2(480f, 200f);
+            minSize = new Vector2(MinimumWindowWidthPixels, MinimumWindowHeightPixels);
             SetRecorderActive(isRecordingEnabled);
             EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
         }
@@ -109,7 +108,7 @@ namespace reromanlee.EventAggregator.Editor
             body.AddToClassList("event-debugger__body");
             root.Add(body);
 
-            listView = new ListView(visibleEntries, RowHeight, () => new TraceRow(), BindRow)
+            listView = new ListView(visibleEntries, RowHeightPixels, () => new TraceRow(), BindRow)
             {
                 selectionType = SelectionType.None,
                 showAlternatingRowBackgrounds = AlternatingRowBackground.ContentOnly,
@@ -126,7 +125,6 @@ namespace reromanlee.EventAggregator.Editor
             emptyLabel.AddToClassList("event-debugger__empty");
             body.Add(emptyLabel);
 
-            // An invisible time label styled like the rows, so the column is measured with the real editor font.
             timeProbe = new Label(TimeWidthSamples[0]) { pickingMode = PickingMode.Ignore };
             timeProbe.AddToClassList("trace-row__time");
             timeProbe.AddToClassList("event-debugger__time-probe");
@@ -142,11 +140,21 @@ namespace reromanlee.EventAggregator.Editor
             Toolbar toolbar = new();
             toolbar.Add(new ToolbarButton(OnClearClicked) { text = "Clear", tooltip = "Discard all recorded events." });
 
-            ToolbarToggle clearOnPlayToggle = new() { text = "Clear on Play", value = clearOnPlay, tooltip = "Discard recorded events when entering Play Mode." };
-            clearOnPlayToggle.RegisterValueChangedCallback(change => clearOnPlay = change.newValue);
+            ToolbarToggle clearOnPlayToggle = new()
+            {
+                text = "Clear on Play",
+                value = shouldClearOnPlay,
+                tooltip = "Discard recorded events when entering Play Mode.",
+            };
+            clearOnPlayToggle.RegisterValueChangedCallback(change => shouldClearOnPlay = change.newValue);
             toolbar.Add(clearOnPlayToggle);
 
-            ToolbarToggle recordToggle = new() { text = "Record", value = isRecordingEnabled, tooltip = "Capture publishes and deliveries. Paused buses skip all tracing work." };
+            ToolbarToggle recordToggle = new()
+            {
+                text = "Record",
+                value = isRecordingEnabled,
+                tooltip = "Capture publishes and deliveries. Paused buses skip all tracing work.",
+            };
             recordToggle.RegisterValueChangedCallback(change =>
             {
                 isRecordingEnabled = change.newValue;
@@ -200,8 +208,8 @@ namespace reromanlee.EventAggregator.Editor
 
         private void OnPlayModeStateChanged(PlayModeStateChange change)
         {
-            // Cleared before Play Mode code runs, so events from the first Awake/OnEnable calls are kept.
-            if (change != PlayModeStateChange.ExitingEditMode || !clearOnPlay)
+            // Clear before Play Mode starts so initial Awake/OnEnable publishes are retained.
+            if (change != PlayModeStateChange.ExitingEditMode || !shouldClearOnPlay)
             {
                 return;
             }
@@ -213,7 +221,6 @@ namespace reromanlee.EventAggregator.Editor
             }
         }
 
-        /// <summary>Cheap poll: does real work only when the trace changed since the last one.</summary>
         private void Poll()
         {
             int version = EventBusDebugger.Version;
@@ -232,7 +239,6 @@ namespace reromanlee.EventAggregator.Editor
             AppendNewEntries();
         }
 
-        /// <summary>Discards all rows and rebuilds from whatever the trace currently retains.</summary>
         private void ResetRows()
         {
             lastClearCount = EventBusDebugger.ClearCount;
@@ -256,7 +262,7 @@ namespace reromanlee.EventAggregator.Editor
             }
 
             retainedEntries.AddRange(pendingEntries);
-            if (retainedEntries.Count > MaxRows)
+            if (retainedEntries.Count > MaximumRowCount)
             {
                 TrimOldestEntries();
                 return;
@@ -277,10 +283,9 @@ namespace reromanlee.EventAggregator.Editor
             UpdateEmptyLabel();
         }
 
-        /// <summary>Drops the oldest rows in one chunk. A user reading older rows keeps seeing the same ones.</summary>
         private void TrimOldestEntries()
         {
-            int removedCount = retainedEntries.Count - MaxRows + TrimChunk;
+            int removedCount = retainedEntries.Count - MaximumRowCount + TrimChunkSize;
             long firstKeptSequence = retainedEntries[removedCount].Sequence;
             retainedEntries.RemoveRange(0, removedCount);
 
@@ -289,12 +294,12 @@ namespace reromanlee.EventAggregator.Editor
             {
                 removedVisibleCount++;
             }
-            float keptOffset = scrollView.verticalScroller.value - removedVisibleCount * RowHeight;
+            float keptOffsetPixels = scrollView.verticalScroller.value - removedVisibleCount * RowHeightPixels;
 
             RebuildVisibleEntries(scrollToBottom: isFollowing);
             if (!isFollowing)
             {
-                SetScrollOffset(Mathf.Max(0f, keptOffset));
+                SetScrollOffset(Mathf.Max(0f, keptOffsetPixels));
             }
         }
 
@@ -326,8 +331,8 @@ namespace reromanlee.EventAggregator.Editor
             }
 
             return searchText.Length == 0
-                || TypeNames.Get(entry.EventType).IndexOf(searchText, System.StringComparison.OrdinalIgnoreCase) >= 0
-                || TypeNames.Get(entry.SubjectType).IndexOf(searchText, System.StringComparison.OrdinalIgnoreCase) >= 0;
+                || TypeNames.Get(entry.EventType).IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0
+                || TypeNames.Get(entry.SubjectType).IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private void BindRow(VisualElement element, int index)
@@ -335,22 +340,20 @@ namespace reromanlee.EventAggregator.Editor
             EventBusDebugger.TraceEntry entry = visibleEntries[index];
             bool isChainStart = index > 0 && visibleEntries[index - 1].ChainId != entry.ChainId;
 
-            // Publishes name their bus, so chains crossing buses read at a glance; redundant once filtered to one bus.
             string busName = null;
             if (entry.Kind == EventBusDebugger.EntryKind.Publish && selectedBusName == AllBusesChoice)
             {
                 busNamesById.TryGetValue(entry.BusId, out busName);
             }
-            ((TraceRow)element).Bind(entry, isChainStart, busName, timeColumnWidth);
+            ((TraceRow)element).Bind(entry, isChainStart, busName, timeColumnWidthPixels);
         }
 
-        /// <summary>Syncs bus names and the bus menu. Buses sharing a display name are listed, and filtered, as one.</summary>
         private void RefreshBuses()
         {
             EventBusDebugger.GetBuses(buses);
 
             bool isRenamed = false;
-            foreach (EventBusDebugger.BusInfo bus in buses)
+            foreach (EventBusDebugger.BusSnapshot bus in buses)
             {
                 if (busNamesById.TryGetValue(bus.Id, out string knownName) && knownName == bus.DisplayName)
                 {
@@ -374,11 +377,10 @@ namespace reromanlee.EventAggregator.Editor
             }
         }
 
-        /// <summary>Recomputes the distinct bus names; returns true when the menu needs rebuilding.</summary>
         private bool UpdateBusMenuItems()
         {
             nextBusMenuItems.Clear();
-            foreach (EventBusDebugger.BusInfo bus in buses)
+            foreach (EventBusDebugger.BusSnapshot bus in buses)
             {
                 int index = IndexOfName(nextBusMenuItems, bus.DisplayName);
                 if (index < 0)
@@ -387,15 +389,14 @@ namespace reromanlee.EventAggregator.Editor
                 }
                 else if (!bus.IsDisposed)
                 {
-                    // A name reads as disposed only while every bus carrying it is disposed.
                     nextBusMenuItems[index] = (bus.DisplayName, false);
                 }
             }
 
             bool isChanged = nextBusMenuItems.Count != busMenuItems.Count;
-            for (int i = 0; !isChanged && i < busMenuItems.Count; i++)
+            for (int index = 0; !isChanged && index < busMenuItems.Count; index++)
             {
-                isChanged = busMenuItems[i] != nextBusMenuItems[i];
+                isChanged = busMenuItems[index] != nextBusMenuItems[index];
             }
 
             if (isChanged)
@@ -408,11 +409,11 @@ namespace reromanlee.EventAggregator.Editor
 
         private static int IndexOfName(List<(string Name, bool IsDisposed)> items, string name)
         {
-            for (int i = 0; i < items.Count; i++)
+            for (int index = 0; index < items.Count; index++)
             {
-                if (items[i].Name == name)
+                if (items[index].Name == name)
                 {
-                    return i;
+                    return index;
                 }
             }
             return -1;
@@ -461,23 +462,21 @@ namespace reromanlee.EventAggregator.Editor
             }
         }
 
-        /// <summary>Sizes the time column for the widest possible time in the font the rows actually render with.</summary>
         private void OnTimeProbeGeometryChanged(GeometryChangedEvent change)
         {
-            float width = 0f;
+            float widthPixels = 0f;
             foreach (string sample in TimeWidthSamples)
             {
-                width = Mathf.Max(width, timeProbe.MeasureTextSize(sample, 0f, VisualElement.MeasureMode.Undefined, 0f, VisualElement.MeasureMode.Undefined).x);
+                widthPixels = Mathf.Max(widthPixels, timeProbe.MeasureTextSize(sample, 0f, VisualElement.MeasureMode.Undefined, 0f, VisualElement.MeasureMode.Undefined).x);
             }
-            width = Mathf.Ceil(width);
-            if (width > 0f && !Mathf.Approximately(width, timeColumnWidth))
+            widthPixels = Mathf.Ceil(widthPixels);
+            if (widthPixels > 0f && !Mathf.Approximately(widthPixels, timeColumnWidthPixels))
             {
-                timeColumnWidth = width;
+                timeColumnWidthPixels = widthPixels;
                 listView.RefreshItems();
             }
         }
 
-        /// <summary>Only user scrolling changes the follow intent: scrolling up stops following, reaching the bottom resumes it.</summary>
         private void OnScrolled(float value)
         {
             if (!isScrollingProgrammatically)
@@ -486,7 +485,6 @@ namespace reromanlee.EventAggregator.Editor
             }
         }
 
-        /// <summary>Re-snaps after every resize of the list or its content, which may land after the rows were added.</summary>
         private void OnListGeometryChanged(GeometryChangedEvent change)
         {
             if (isFollowing)
@@ -495,12 +493,11 @@ namespace reromanlee.EventAggregator.Editor
             }
         }
 
-        /// <summary>True when there is nothing to scroll yet, or the view is within one row of the bottom.</summary>
         private bool IsScrolledToBottom()
         {
             Scroller scroller = scrollView.verticalScroller;
             float highValue = scroller.highValue;
-            return float.IsNaN(highValue) || highValue <= 0f || scroller.value >= highValue - RowHeight;
+            return float.IsNaN(highValue) || highValue <= 0f || scroller.value >= highValue - RowHeightPixels;
         }
 
         private void ScrollToBottom()
@@ -520,12 +517,12 @@ namespace reromanlee.EventAggregator.Editor
             }
         }
 
-        private void SetScrollOffset(float offset)
+        private void SetScrollOffset(float offsetPixels)
         {
             isScrollingProgrammatically = true;
             try
             {
-                scrollView.verticalScroller.value = offset;
+                scrollView.verticalScroller.value = offsetPixels;
             }
             finally
             {
@@ -533,7 +530,7 @@ namespace reromanlee.EventAggregator.Editor
             }
         }
 
-        private static T LoadAsset<T>(string guid) where T : Object
+        private static T LoadAsset<T>(string guid) where T : UnityEngine.Object
         {
             string path = AssetDatabase.GUIDToAssetPath(guid);
             return string.IsNullOrEmpty(path) ? null : AssetDatabase.LoadAssetAtPath<T>(path);
