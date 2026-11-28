@@ -45,3 +45,4 @@ DotNet/**/TestResults/
 /UnityProject/UserSettings/
 /UnityProject/*.csproj
 /UnityProject/*.sln
+/UnityProject/*.slnx

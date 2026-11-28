@@ -11,5 +11,8 @@
 /Packages/packages-lock.json
 *.csproj
 *.sln
+*.slnx
+/Assets/Resources/
+/Assets/Resources.meta
 /Assets/Samples/
 /Assets/Samples.meta
