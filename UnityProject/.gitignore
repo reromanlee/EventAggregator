@@ -12,6 +12,7 @@
 *.csproj
 *.sln
 *.slnx
+/.vsconfig
 /Assets/Resources/
 /Assets/Resources.meta
 /Assets/Samples/

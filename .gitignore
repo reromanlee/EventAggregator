@@ -46,3 +46,4 @@ DotNet/**/TestResults/
 /UnityProject/*.csproj
 /UnityProject/*.sln
 /UnityProject/*.slnx
+/UnityProject/.vsconfig
