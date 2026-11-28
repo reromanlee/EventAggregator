@@ -2,7 +2,7 @@ using UnityEngine;
 
 namespace reromanlee.EventAggregator.Samples.GettingStarted
 {
-    /// <summary>Stands in for the HUD: shows live values in its Inspector and logs notifications to the Console.</summary>
+    /// <summary>Displays live match telemetry in the Inspector and logs notifications to the Console.</summary>
     public sealed class Hud : MonoBehaviour, IEventListener<HudChanged>, IEventListener<NotificationRequested>
     {
         [SerializeField] private int score;
@@ -27,21 +27,21 @@ namespace reromanlee.EventAggregator.Samples.GettingStarted
             eventBus.Unsubscribe<NotificationRequested>(this);
         }
 
-        public void Handle(HudChanged eventData)
+        public void Handle(HudChanged payload)
         {
-            score = eventData.Score;
-            enemiesAlive = eventData.EnemiesAlive;
+            score = payload.Score;
+            enemiesAlive = payload.EnemiesAlive;
         }
 
-        public void Handle(NotificationRequested eventData)
+        public void Handle(NotificationRequested payload)
         {
-            string message = eventData.Kind switch
+            string message = payload.Kind switch
             {
-                NotificationKind.MatchStarted => $"Match {eventData.Value} started.",
-                NotificationKind.MilestoneReached => $"Milestone: {eventData.Value} points!",
-                NotificationKind.MatchEnded => $"Match over with {eventData.Value} points.",
-                NotificationKind.NewBestScore => $"New best score: {eventData.Value} points!",
-                _ => eventData.Kind.ToString(),
+                NotificationKind.MatchStarted => $"Match {payload.Value} started.",
+                NotificationKind.MilestoneReached => $"Milestone: {payload.Value} points!",
+                NotificationKind.MatchEnded => $"Match over with {payload.Value} points.",
+                NotificationKind.NewBestScore => $"New best score: {payload.Value} points!",
+                _ => payload.Kind.ToString(),
             };
             Debug.Log(message, this);
         }

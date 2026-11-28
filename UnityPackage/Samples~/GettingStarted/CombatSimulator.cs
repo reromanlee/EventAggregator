@@ -1,33 +1,36 @@
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Serialization;
 
 namespace reromanlee.EventAggregator.Samples.GettingStarted
 {
-    /// <summary>A publisher standing in for real gameplay: spawns an enemy on a fixed interval and defeats each one a moment later.</summary>
+    /// <summary>Spawns enemies on a fixed interval and defeats each after a fixed lifetime.</summary>
     public sealed class CombatSimulator : MonoBehaviour
     {
         private readonly struct Enemy
         {
             public readonly int Id;
-            public readonly float DefeatTime;
+            public readonly float DefeatTimeSeconds;
 
-            public Enemy(int id, float defeatTime)
+            public Enemy(int id, float defeatTimeSeconds)
             {
                 Id = id;
-                DefeatTime = defeatTime;
+                DefeatTimeSeconds = defeatTimeSeconds;
             }
         }
 
-        [SerializeField] private float spawnInterval = 0.6f;
-        [SerializeField] private float enemyLifetime = 1.5f;
+        [FormerlySerializedAs("spawnInterval")]
+        [SerializeField] private float spawnIntervalSeconds = 0.6f;
+        [FormerlySerializedAs("enemyLifetime")]
+        [SerializeField] private float enemyLifetimeSeconds = 1.5f;
         [SerializeField] private int minimumPoints = 10;
         [SerializeField] private int maximumPoints = 30;
 
-        // Every enemy lives equally long, so they are defeated in spawn order and a queue is all the simulation needs.
+        // Uniform lifetime preserves FIFO defeat order.
         private readonly Queue<Enemy> aliveEnemies = new();
         private IEventBus eventBus;
         private int nextEnemyId;
-        private float nextSpawnTime;
+        private float nextSpawnTimeSeconds;
 
         public void Construct(IEventBus bus)
         {
@@ -36,16 +39,16 @@ namespace reromanlee.EventAggregator.Samples.GettingStarted
 
         private void Update()
         {
-            float time = Time.time;
-            if (time >= nextSpawnTime)
+            float currentTimeSeconds = Time.time;
+            if (currentTimeSeconds >= nextSpawnTimeSeconds)
             {
-                nextSpawnTime = time + spawnInterval;
+                nextSpawnTimeSeconds = currentTimeSeconds + spawnIntervalSeconds;
                 int enemyId = ++nextEnemyId;
-                aliveEnemies.Enqueue(new Enemy(enemyId, time + enemyLifetime));
+                aliveEnemies.Enqueue(new Enemy(enemyId, currentTimeSeconds + enemyLifetimeSeconds));
                 eventBus.Publish(new EnemySpawned(enemyId));
             }
 
-            while (aliveEnemies.Count > 0 && aliveEnemies.Peek().DefeatTime <= time)
+            while (aliveEnemies.Count > 0 && aliveEnemies.Peek().DefeatTimeSeconds <= currentTimeSeconds)
             {
                 Enemy enemy = aliveEnemies.Dequeue();
                 eventBus.Publish(new EnemyDefeated(enemy.Id, Random.Range(minimumPoints, maximumPoints + 1)));

@@ -1,16 +1,17 @@
 using UnityEngine;
+using UnityEngine.Serialization;
 
 namespace reromanlee.EventAggregator.Samples.GettingStarted
 {
     /// <summary>
-    /// Runs matches back to back. Each match gets its own bus and its own components, and both are torn down when
-    /// it ends, so nothing from one match can leak into the next. The Event Debugger lists every match bus and
-    /// marks finished ones as disposed.
+    /// Runs consecutive matches, creating and disposing one scoped <see cref="EventBus"/> per match.
     /// </summary>
     public sealed class MatchDirector : MonoBehaviour
     {
-        [SerializeField] private float matchDuration = 15f;
-        [SerializeField] private float breakDuration = 3f;
+        [FormerlySerializedAs("matchDuration")]
+        [SerializeField] private float matchDurationSeconds = 15f;
+        [FormerlySerializedAs("breakDuration")]
+        [SerializeField] private float breakDurationSeconds = 3f;
 
         private IEventBus applicationBus;
         private IEventBus interfaceBus;
@@ -18,7 +19,7 @@ namespace reromanlee.EventAggregator.Samples.GettingStarted
         private GameObject matchRoot;
         private ScoreKeeper scoreKeeper;
         private int matchNumber;
-        private float nextTransitionTime;
+        private float nextTransitionTimeSeconds;
 
         public void Construct(IEventBus application, IEventBus userInterface)
         {
@@ -28,7 +29,7 @@ namespace reromanlee.EventAggregator.Samples.GettingStarted
 
         private void Update()
         {
-            if (Time.time < nextTransitionTime)
+            if (Time.time < nextTransitionTimeSeconds)
             {
                 return;
             }
@@ -63,15 +64,14 @@ namespace reromanlee.EventAggregator.Samples.GettingStarted
             matchRoot.SetActive(true);
 
             applicationBus.Publish(new MatchStarted(matchNumber));
-            nextTransitionTime = Time.time + matchDuration;
+            nextTransitionTimeSeconds = Time.time + matchDurationSeconds;
         }
 
         private void EndMatch()
         {
             int finalScore = scoreKeeper.Score;
 
-            // Deactivating first runs every OnDisable right now, so the match's components unsubscribe and stop
-            // updating before their bus is disposed.
+            // Deactivate first so every component runs OnDisable and unsubscribes before matchBus disposes.
             matchRoot.SetActive(false);
             Destroy(matchRoot);
             matchBus.Dispose();
@@ -80,7 +80,7 @@ namespace reromanlee.EventAggregator.Samples.GettingStarted
             scoreKeeper = null;
 
             applicationBus.Publish(new MatchEnded(matchNumber, finalScore));
-            nextTransitionTime = Time.time + breakDuration;
+            nextTransitionTimeSeconds = Time.time + breakDurationSeconds;
         }
     }
 }
