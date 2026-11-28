@@ -1,6 +1,6 @@
 {
-    "name": "reromanlee.EventAggregator.Editor.Tests",
-    "rootNamespace": "reromanlee.EventAggregator.Editor.Tests",
+    "name": "reromanlee.EventAggregator.Tests.Editor",
+    "rootNamespace": "reromanlee.EventAggregator.Tests.Editor",
     "references": [
         "reromanlee.EventAggregator",
         "reromanlee.EventAggregator.Editor",

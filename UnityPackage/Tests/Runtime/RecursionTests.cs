@@ -1,4 +1,4 @@
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
+#if UNITY_EDITOR || UNITY_ASSERTIONS || UNITY_ENABLE_CHECKS
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 using NUnit.Framework;
@@ -7,7 +7,7 @@ using UnityEngine.TestTools;
 
 namespace reromanlee.EventAggregator.Tests
 {
-    /// <summary>The recursion guard exists only in the editor and development builds, and so do these tests.</summary>
+    /// <summary>The recursion guard compiles in Editor, Checked, Debug, and Development builds only.</summary>
     public sealed class RecursionTests
     {
         [Test]
@@ -64,11 +64,11 @@ namespace reromanlee.EventAggregator.Tests
         {
             using EventBus bus = new();
             RecordingListener<Ping> listener = new();
-            listener.OnHandle = eventData =>
+            listener.OnHandle = payload =>
             {
-                if (eventData.Value < 32)
+                if (payload.Value < 32)
                 {
-                    bus.Publish(new Ping(eventData.Value + 1));
+                    bus.Publish(new Ping(payload.Value + 1));
                 }
             };
             bus.Subscribe(listener);

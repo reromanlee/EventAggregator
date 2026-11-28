@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using NUnit.Framework;
 
-namespace reromanlee.EventAggregator.Editor.Tests
+namespace reromanlee.EventAggregator.Tests.Editor
 {
     public sealed class EventBusDebuggerTests
     {
@@ -15,7 +15,6 @@ namespace reromanlee.EventAggregator.Editor.Tests
         {
         }
 
-        /// <summary>Answers every request with a response, forming a two-level chain.</summary>
         private sealed class Responder : IEventListener<Request>
         {
             private readonly IEventBus bus;
@@ -25,7 +24,7 @@ namespace reromanlee.EventAggregator.Editor.Tests
                 this.bus = bus;
             }
 
-            public void Handle(Request eventData)
+            public void Handle(Request payload)
             {
                 bus.Publish(new Response());
             }
@@ -33,7 +32,7 @@ namespace reromanlee.EventAggregator.Editor.Tests
 
         private sealed class ResponseSink : IEventListener<Response>
         {
-            public void Handle(Response eventData)
+            public void Handle(Response payload)
             {
             }
         }
@@ -129,8 +128,37 @@ namespace reromanlee.EventAggregator.Editor.Tests
                 }
             }
 
-            // Conservative stack scanning may keep a few instances alive; most must be gone.
             Assert.That(remaining, Is.LessThan(busIds.Length / 2));
+        }
+
+        [Test]
+        public void PruneGoneBuses_PreservesActiveRecorderCountAndReclaimsCollectedBuses()
+        {
+            EventBusDebugger.AddRecorder();
+            try
+            {
+                int[] busIds = RegisterAbandonedBuses(32);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+
+                EventBusDebugger.PruneGoneBuses();
+
+                Assert.That(EventBusDebugger.IsRecording, Is.True, "Pruning gone buses must not reset active recorders.");
+                int remaining = 0;
+                foreach (int busId in busIds)
+                {
+                    if (GetBus(busId).HasValue)
+                    {
+                        remaining++;
+                    }
+                }
+                Assert.That(remaining, Is.LessThan(busIds.Length / 2));
+            }
+            finally
+            {
+                EventBusDebugger.RemoveRecorder();
+            }
         }
 
         [Test]
@@ -151,16 +179,16 @@ namespace reromanlee.EventAggregator.Editor.Tests
             try
             {
                 using EventBus bus = new();
-                for (int i = 0; i < EventBusDebugger.Capacity + 100; i++)
+                for (int index = 0; index < EventBusDebugger.Capacity + 100; index++)
                 {
                     bus.Publish(new Response());
                 }
 
                 List<EventBusDebugger.TraceEntry> entries = CopySince(-1);
                 Assert.That(entries, Has.Count.EqualTo(EventBusDebugger.Capacity));
-                for (int i = 1; i < entries.Count; i++)
+                for (int index = 1; index < entries.Count; index++)
                 {
-                    Assert.That(entries[i].Sequence, Is.EqualTo(entries[i - 1].Sequence + 1));
+                    Assert.That(entries[index].Sequence, Is.EqualTo(entries[index - 1].Sequence + 1));
                 }
             }
             finally
@@ -182,7 +210,7 @@ namespace reromanlee.EventAggregator.Editor.Tests
             Assert.That(EventBusDebugger.IsRecording, Is.False);
         }
 
-        private static void AssertEntry(in EventBusDebugger.TraceEntry entry, EventBusDebugger.EntryKind kind, System.Type eventType, System.Type subjectType, int depth)
+        private static void AssertEntry(in EventBusDebugger.TraceEntry entry, EventBusDebugger.EntryKind kind, Type eventType, Type subjectType, int depth)
         {
             Assert.That(entry.Kind, Is.EqualTo(kind));
             Assert.That(entry.EventType, Is.EqualTo(eventType));
@@ -194,9 +222,9 @@ namespace reromanlee.EventAggregator.Editor.Tests
         private static int[] RegisterAbandonedBuses(int count)
         {
             int[] busIds = new int[count];
-            for (int i = 0; i < count; i++)
+            for (int index = 0; index < count; index++)
             {
-                busIds[i] = FindBusId(new EventBus(), $"Abandoned {i}");
+                busIds[index] = FindBusId(new EventBus(), $"Abandoned {index}");
             }
             return busIds;
         }
@@ -204,18 +232,18 @@ namespace reromanlee.EventAggregator.Editor.Tests
         private static int FindBusId(EventBus bus, string uniqueName)
         {
             bus.SetDebugName(uniqueName);
-            List<EventBusDebugger.BusInfo> buses = new();
+            List<EventBusDebugger.BusSnapshot> buses = new();
             EventBusDebugger.GetBuses(buses);
-            EventBusDebugger.BusInfo match = buses.FindLast(info => info.DisplayName == uniqueName);
+            EventBusDebugger.BusSnapshot match = buses.FindLast(snapshot => snapshot.DisplayName == uniqueName);
             Assert.That(match.DisplayName, Is.EqualTo(uniqueName), "The bus did not register with the debugger.");
             return match.Id;
         }
 
-        private static EventBusDebugger.BusInfo? GetBus(int busId)
+        private static EventBusDebugger.BusSnapshot? GetBus(int busId)
         {
-            List<EventBusDebugger.BusInfo> buses = new();
+            List<EventBusDebugger.BusSnapshot> buses = new();
             EventBusDebugger.GetBuses(buses);
-            int index = buses.FindIndex(info => info.Id == busId);
+            int index = buses.FindIndex(snapshot => snapshot.Id == busId);
             return index >= 0 ? buses[index] : null;
         }
 
